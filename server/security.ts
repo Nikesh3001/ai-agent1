@@ -12,7 +12,7 @@ import {
 
 const MAX_EVENTS = 250;
 
-let projectId = 'gen-lang-client-0475127863';
+let projectId = '';
 try {
   const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {

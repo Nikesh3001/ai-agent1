@@ -26,6 +26,15 @@ export enum OperationType {
   WRITE = 'write',
 }
 
+export interface FirestoreDiagnostics {
+  projectId: string;
+  databaseId: string;
+  errorCode?: string | null;
+  tokenEmailVerified?: boolean | null;
+  tokenSubMatches?: boolean | null;
+  signInProvider?: string | null;
+}
+
 export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
@@ -41,13 +50,20 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+  diagnostics?: FirestoreDiagnostics;
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  diagnostics?: Partial<FirestoreDiagnostics>
 ): never {
+  const errorCode =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : null;
+
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -64,6 +80,12 @@ export function handleFirestoreError(
     },
     operationType,
     path,
+    diagnostics: {
+      projectId: firebaseConfig.projectId,
+      databaseId: firebaseConfig.firestoreDatabaseId,
+      errorCode,
+      ...diagnostics,
+    },
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));

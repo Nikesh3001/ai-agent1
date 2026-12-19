@@ -22,8 +22,6 @@ interface SidebarProps {
   onChangeView: (view: ActiveWorkspaceView) => void;
   onCollapseDesktop: () => void;
   onCloseMobile: () => void;
-  onExportWorkspace: () => void;
-  onResetWorkspace: () => void;
   onSignIn?: () => void;
   onSignOut?: () => void;
 }
@@ -49,20 +47,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onChangeView,
   onCollapseDesktop,
   onCloseMobile,
-  onExportWorkspace,
-  onResetWorkspace,
   onSignIn,
   onSignOut,
 }) => {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!profileMenuOpen) {
-      setConfirmReset(false);
-      return;
-    }
+    if (!profileMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
         setProfileMenuOpen(false);
@@ -179,7 +171,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { view: 'workspace', label: 'AI Workspace', icon: 'workspaces', colorClass: 'text-primary' },
     { view: 'memory', label: 'Memory', icon: 'memory', colorClass: 'text-primary' },
     { view: 'library', label: 'Library', icon: 'collections_bookmark' },
-    { view: 'security', label: 'Security Center', icon: 'shield', colorClass: 'text-success' },
     { view: 'settings', label: 'Settings', icon: 'settings' },
   ];
 
@@ -383,57 +374,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span>Sign in</span>
                 </button>
               )
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setProfileMenuOpen(false);
-                onExportWorkspace();
-              }}
-              className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-left text-xs font-medium text-on-surface hover:bg-surface-container-highest transition-colors"
-            >
-              <span className="material-symbols-outlined text-base text-secondary" aria-hidden="true">
-                download
-              </span>
-              <span>Export Conversations</span>
-            </button>
-            {confirmReset ? (
-              <div className="p-2 rounded-md bg-error-container/40 border border-error/40 flex flex-col gap-1.5 mt-0.5">
-                <span className="text-[11px] text-on-error-container">
-                  Reset local workspace to defaults?
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmReset(false);
-                      setProfileMenuOpen(false);
-                      onResetWorkspace();
-                    }}
-                    className="flex-1 px-2 py-1 rounded bg-error text-on-error text-xs font-medium"
-                  >
-                    Confirm
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReset(false)}
-                    className="px-2 py-1 text-xs text-on-surface-variant hover:text-on-surface"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmReset(true)}
-                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-left text-xs font-medium text-error hover:bg-surface-container-highest transition-colors"
-              >
-                <span className="material-symbols-outlined text-base" aria-hidden="true">
-                  restart_alt
-                </span>
-                <span>Reset Workspace Data</span>
-              </button>
             )}
           </div>
         )}

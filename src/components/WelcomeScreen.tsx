@@ -1,10 +1,9 @@
 import React from 'react';
-import { STARTER_PROMPTS, StarterPromptCard } from '../data/seedData';
 import { ToolId } from '../types';
 
 interface WelcomeScreenProps {
   userName: string;
-  onSelectStarter: (prompt: string, suggestedTool?: ToolId) => void;
+  onSelectStarter?: (prompt: string, suggestedTool?: ToolId) => void;
 }
 
 function getTimeGreeting(): string {
@@ -14,7 +13,7 @@ function getTimeGreeting(): string {
   return 'Good evening';
 }
 
-export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ userName, onSelectStarter }) => {
+export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ userName }) => {
   const firstName = userName.trim().split(/\s+/)[0] || 'Elena';
   const greeting = getTimeGreeting();
 
@@ -35,32 +34,6 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ userName, onSelect
         <p className="font-body text-[16px] leading-[26px] text-on-surface-variant max-w-prose text-pretty">
           Ask a question, launch a multi-step agent task, or attach files to analyze.
         </p>
-      </div>
-
-      <div className="w-full grid grid-cols-1 md:grid-cols-2 gap-4 text-left">
-        {STARTER_PROMPTS.map((card: StarterPromptCard) => (
-          <button
-            key={card.title}
-            type="button"
-            onClick={() => onSelectStarter(card.prompt, card.suggestedTool)}
-            className="p-4 rounded-lg bg-surface-container border border-outline-variant hover:bg-surface-container-high hover:border-outline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-100 flex flex-col gap-1"
-          >
-            <div className="flex items-center justify-between gap-2 w-full">
-              <span className="font-title text-[16px] leading-[22px] font-semibold text-on-surface">
-                {card.title}
-              </span>
-              <span
-                className={`material-symbols-outlined text-[18px] ${card.iconColor} shrink-0`}
-                aria-hidden="true"
-              >
-                {card.icon}
-              </span>
-            </div>
-            <p className="font-body text-[14px] leading-[22px] text-on-surface-variant">
-              {card.description}
-            </p>
-          </button>
-        ))}
       </div>
     </section>
   );

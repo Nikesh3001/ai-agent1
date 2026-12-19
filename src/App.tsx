@@ -12,7 +12,6 @@ import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
 import { AgentModeView } from './components/AgentModeView';
 import { MemoryView } from './components/MemoryView';
 import { WorkspaceView } from './components/WorkspaceView';
-import { SecurityCenterView } from './components/SecurityCenterView';
 import { LoginPage } from './components/LoginPage';
 import {
   INITIAL_CONVERSATIONS,
@@ -1167,8 +1166,6 @@ export default function App() {
       ? 'Projects'
       : activeView === 'library'
       ? 'Library'
-      : activeView === 'security'
-      ? 'Security Center'
       : 'Settings';
 
   const surfaceBgClass =
@@ -1177,13 +1174,31 @@ export default function App() {
   const isAuthenticated = authReady && Boolean(firebaseUser);
   const isSignedIn = authReady && Boolean(firebaseUser && firebaseUser.emailVerified);
 
-  if (showLoginPage) {
+  if (!authReady) {
     return (
-      <LoginPage
-        onSuccess={closeLoginPage}
-        onContinueLocal={closeLoginPage}
-      />
+      <div className="min-h-dvh w-full bg-surface-container-lowest text-on-surface flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-10 h-10 rounded-lg bg-primary-container flex items-center justify-center animate-pulse">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"
+                stroke="#EDE0FF"
+                strokeWidth="1.8"
+                strokeLinejoin="round"
+              />
+              <circle cx="12" cy="12" r="2.5" fill="#ADC6FF" />
+            </svg>
+          </div>
+          <span className="font-mono text-xs text-on-surface-variant tracking-wide">
+            NEXUS AI
+          </span>
+        </div>
+      </div>
     );
+  }
+
+  if (!isAuthenticated || showLoginPage) {
+    return <LoginPage onSuccess={closeLoginPage} />;
   }
 
   return (
@@ -1237,8 +1252,6 @@ export default function App() {
         onChangeView={(view) => setActiveView(view)}
         onCollapseDesktop={() => setIsSidebarCollapsedDesktop(true)}
         onCloseMobile={() => setIsSidebarOpenMobile(false)}
-        onExportWorkspace={handleExportWorkspace}
-        onResetWorkspace={handleResetWorkspace}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
       />
@@ -1620,12 +1633,6 @@ export default function App() {
           </main>
         )}
 
-        {activeView === 'security' && (
-          <main className="flex-1 min-h-0 overflow-y-auto">
-            <SecurityCenterView getAuthHeaders={getAuthHeaders} />
-          </main>
-        )}
-
         {activeView === 'settings' && (
           <main className="flex-1 min-h-0 overflow-y-auto">
             <SettingsView
@@ -1644,7 +1651,6 @@ export default function App() {
                 }
               }}
               onOpenMemoryPage={() => setActiveView('memory')}
-              onOpenSecurityCenter={() => setActiveView('security')}
               onExportWorkspace={handleExportWorkspace}
               onClearChats={() => {
                 setConversations([]);

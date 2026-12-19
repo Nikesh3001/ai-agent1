@@ -194,7 +194,6 @@ export type ActiveWorkspaceView =
   | 'workspace'
   | 'projects'
   | 'library'
-  | 'security'
   | 'settings';
 
 export type SecurityRiskLevel = 'low' | 'medium' | 'high' | 'critical';

@@ -25,7 +25,6 @@ interface SettingsViewProps {
   };
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
   onOpenMemoryPage: () => void;
-  onOpenSecurityCenter?: () => void;
   onExportWorkspace: () => void;
   onClearChats: () => void;
   onResetWorkspace: () => void;
@@ -49,7 +48,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   stats,
   onUpdateSettings,
   onOpenMemoryPage,
-  onOpenSecurityCenter,
   onExportWorkspace,
   onClearChats,
   onResetWorkspace,
@@ -547,18 +545,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-title text-base font-semibold text-on-surface">Security &amp; Safety</h2>
-                {onOpenSecurityCenter && (
-                  <button
-                    type="button"
-                    onClick={onOpenSecurityCenter}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-surface-container-high border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-container-highest transition-colors"
-                  >
-                    <span className="material-symbols-outlined text-sm text-primary" aria-hidden="true">
-                      shield
-                    </span>
-                    <span>Open Security Center</span>
-                  </button>
-                )}
               </div>
               <p className="text-sm text-on-surface-variant leading-relaxed">
                 All Gemini API requests execute exclusively on the server backend with layered prompt-injection detection, secret/PII redaction, SSRF URL gating, strict tool and binary MIME allowlists, nonce-tagged XML data isolation, output sanitization, and sliding-window rate limits. External citations and SVGs are strictly sanitized, PDF previews never execute inline scripts, and JavaScript snippets run inside an opaque-origin sandboxed iframe.

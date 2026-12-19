@@ -3,7 +3,7 @@ import { formatAuthError, signInWithGitHub, signInWithGoogle } from '../lib/fire
 
 interface LoginPageProps {
   onSuccess: () => void;
-  onContinueLocal: () => void;
+  onContinueLocal?: () => void;
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onContinueLocal }) => {
@@ -35,117 +35,25 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onContinueLocal
   };
 
   return (
-    <div className="min-h-dvh w-full bg-surface-container-lowest text-on-surface flex flex-col lg:flex-row">
-      {/* Left Brand & Security Architecture Panel */}
-      <section className="order-2 lg:order-1 relative lg:w-[46%] xl:w-[48%] px-6 sm:px-10 lg:px-14 py-10 lg:py-14 flex flex-col justify-between bg-surface-container-low border-t lg:border-t-0 lg:border-r border-outline-variant overflow-hidden">
-        {/* Subtle ambient accent */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-28 -left-24 w-80 h-80 rounded-full bg-primary-container/15 blur-3xl"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-24 -right-24 w-80 h-80 rounded-full bg-secondary-container/15 blur-3xl"
-        />
-
-        <div className="relative z-10 flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-md bg-primary-container flex items-center justify-center shrink-0">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"
-                stroke="#EDE0FF"
-                strokeWidth="1.8"
-                strokeLinejoin="round"
-              />
-              <circle cx="12" cy="12" r="2.5" fill="#ADC6FF" />
-            </svg>
-          </div>
-          <span className="font-headline text-xl font-semibold tracking-tight text-on-surface">
-            NEXUS AI
-          </span>
-        </div>
-
-        <div className="relative z-10 my-10 lg:my-0 flex flex-col gap-6 max-w-md">
-          <div className="flex flex-col gap-3">
-            <div className="inline-flex items-center gap-2 text-xs font-mono text-success">
-              <span className="relative flex h-2 w-2" aria-hidden="true">
-                <span className="nexus-pulse-ring absolute inline-flex h-full w-full rounded-full bg-success opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-success nexus-glow-emerald" />
-              </span>
-              <span>OWASP LLM defense pipeline active</span>
-            </div>
-            <h1 className="font-headline text-3xl sm:text-4xl font-semibold leading-tight text-on-surface">
-              Your workspace, protected by default.
-            </h1>
-            <p className="font-body text-sm sm:text-base leading-relaxed text-on-surface-variant">
-              Sign in to sync conversations, projects, and screened long-term memory across devices with per-user isolation and verified token auth.
-            </p>
-          </div>
-
-          <ul className="flex flex-col gap-3.5 text-sm text-on-surface-variant border-t border-outline-variant/60 pt-6">
-            <li className="flex items-start gap-3">
-              <span className="material-symbols-outlined text-[18px] text-success mt-0.5 shrink-0" aria-hidden="true">
-                verified_user
-              </span>
-              <span>
-                <strong className="text-on-surface font-medium">RS256 token verification</strong> — Firebase ID tokens are validated server-side against Google public certificates.
-              </span>
-            </li>
-            <li className="flex items-start gap-3">
-              <span className="material-symbols-outlined text-[18px] text-primary mt-0.5 shrink-0" aria-hidden="true">
-                shield
-              </span>
-              <span>
-                <strong className="text-on-surface font-medium">Layered prompt protection</strong> — Direct/indirect injection detection, secret redaction, and nonce-tagged XML data isolation.
-              </span>
-            </li>
-            <li className="flex items-start gap-3">
-              <span className="material-symbols-outlined text-[18px] text-secondary mt-0.5 shrink-0" aria-hidden="true">
-                lock
-              </span>
-              <span>
-                <strong className="text-on-surface font-medium">UID-scoped isolation</strong> — Local storage and cloud documents stay strictly separated per signed-in account.
-              </span>
-            </li>
-          </ul>
-        </div>
-
-        <div className="relative z-10 text-xs text-on-surface-variant/80 flex flex-wrap items-center gap-2">
-          <span>Server-side Gemini proxy</span>
-          <span aria-hidden="true">·</span>
-          <span>Stateless inference</span>
-          <span aria-hidden="true">·</span>
-          <span>Zero API keys in browser</span>
-        </div>
-      </section>
-
-      {/* Right Authentication Surface */}
-      <main className="order-1 lg:order-2 flex-1 flex flex-col items-center justify-center px-6 sm:px-10 py-10 sm:py-12">
+    <div className="min-h-dvh w-full bg-surface-container-lowest text-on-surface flex flex-col">
+      {/* Authentication Surface */}
+      <main className="flex-1 flex flex-col items-center justify-center px-6 sm:px-10 py-10 sm:py-12">
         <div className="w-full max-w-sm flex flex-col gap-6">
-          <div className="lg:hidden flex items-center justify-between gap-2 pb-4 border-b border-outline-variant/60">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-md bg-primary-container flex items-center justify-center shrink-0">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path
-                    d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"
-                    stroke="#EDE0FF"
-                    strokeWidth="1.8"
-                    strokeLinejoin="round"
-                  />
-                  <circle cx="12" cy="12" r="2.5" fill="#ADC6FF" />
-                </svg>
-              </div>
-              <span className="font-headline text-lg font-semibold tracking-tight text-on-surface">
-                NEXUS AI
-              </span>
+          <div className="flex items-center gap-2.5 pb-4 border-b border-outline-variant/60">
+            <div className="w-8 h-8 rounded-md bg-primary-container flex items-center justify-center shrink-0">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 3L20 7.5V16.5L12 21L4 16.5V7.5L12 3Z"
+                  stroke="#EDE0FF"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+                <circle cx="12" cy="12" r="2.5" fill="#ADC6FF" />
+              </svg>
             </div>
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-success">
-              <span className="relative flex h-2 w-2" aria-hidden="true">
-                <span className="nexus-pulse-ring absolute inline-flex h-full w-full rounded-full bg-success opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-success nexus-glow-emerald" />
-              </span>
-              <span>Protected</span>
-            </div>
+            <span className="font-headline text-lg font-semibold tracking-tight text-on-surface">
+              NEXUS AI
+            </span>
           </div>
 
           <div className="flex flex-col gap-1.5">
@@ -221,22 +129,28 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onContinueLocal
             </button>
           </div>
 
-          <div className="flex items-center gap-3 text-[11px] text-on-surface-variant/80">
-            <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
-            <span>or</span>
-            <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
-          </div>
+          {onContinueLocal && (
+            <>
+              <div className="flex items-center gap-3 text-[11px] text-on-surface-variant/80">
+                <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
+                <span>or</span>
+                <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
+              </div>
 
-          <button
-            type="button"
-            onClick={onContinueLocal}
-            className="w-full h-10 px-4 rounded-lg bg-transparent border border-outline-variant/70 hover:bg-surface-container text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            Continue in Local Workspace
-          </button>
+              <button
+                type="button"
+                onClick={onContinueLocal}
+                className="w-full h-10 px-4 rounded-lg bg-transparent border border-outline-variant/70 hover:bg-surface-container text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                Continue in Local Workspace
+              </button>
+            </>
+          )}
 
           <p className="text-[11px] leading-relaxed text-on-surface-variant/80 text-center">
-            Cloud sync requires a verified account email. Local Workspace keeps your data strictly in this browser.
+            {onContinueLocal
+              ? 'Cloud sync requires a verified account email. Local Workspace keeps your data strictly in this browser.'
+              : 'Sign in with a verified account to access NEXUS AI and sync your workspace.'}
           </p>
         </div>
       </main>

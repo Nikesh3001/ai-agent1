@@ -6,11 +6,11 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
@@ -31,18 +31,63 @@ function isVerifiedUser(user: User | null): user is User {
   return Boolean(user && user.uid && user.emailVerified);
 }
 
+function toTimestampMs(value: unknown): number {
+  if (value && typeof value === 'object' && 'toMillis' in value && typeof (value as { toMillis?: unknown }).toMillis === 'function') {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  return 0;
+}
+
 export async function ensureUserProfile(user: User): Promise<void> {
   if (!isVerifiedUser(user)) return;
   const uid = sanitizeDocId(user.uid, 'user');
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
 
-  const displayName = (user.displayName || user.email?.split('@')[0] || 'Nexus User').slice(0, 120);
-  const email = (user.email || 'user@example.com').slice(0, 254);
+  const displayName = (
+    user.displayName?.trim() ||
+    user.email?.split('@')[0]?.trim() ||
+    'Nexus User'
+  ).slice(0, 120);
+  const email = (user.email?.trim() || 'user@example.com').slice(0, 254);
+
+  // Check actual JWT claims (not just cached user.emailVerified) and force-refresh once if stale
+  let tokenDiagnostics: {
+    tokenEmailVerified: boolean | null;
+    tokenSubMatches: boolean | null;
+    signInProvider: string | null;
+  } = {
+    tokenEmailVerified: null,
+    tokenSubMatches: null,
+    signInProvider: null,
+  };
 
   try {
-    const existing = await getDoc(ref);
-    if (!existing.exists()) {
+    let tokenResult = await user.getIdTokenResult();
+    if (tokenResult.claims.email_verified !== true || tokenResult.claims.sub !== user.uid) {
+      tokenResult = await user.getIdTokenResult(true);
+    }
+    tokenDiagnostics = {
+      tokenEmailVerified: tokenResult.claims.email_verified === true,
+      tokenSubMatches: tokenResult.claims.sub === user.uid,
+      signInProvider: tokenResult.signInProvider ?? null,
+    };
+    if (!tokenDiagnostics.tokenEmailVerified || !tokenDiagnostics.tokenSubMatches) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  let existing;
+  try {
+    existing = await getDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path, tokenDiagnostics);
+  }
+
+  if (!existing.exists()) {
+    try {
       await setDoc(ref, {
         uid,
         displayName,
@@ -50,15 +95,25 @@ export async function ensureUserProfile(user: User): Promise<void> {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } else {
-      await updateDoc(ref, {
-        displayName,
-        email,
-        updatedAt: serverTimestamp(),
-      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path, tokenDiagnostics);
     }
+    return;
+  }
+
+  const data = existing.data();
+  if (data.displayName === displayName && data.email === email) {
+    return;
+  }
+
+  try {
+    await updateDoc(ref, {
+      displayName,
+      email,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path, tokenDiagnostics);
   }
 }
 
@@ -68,20 +123,20 @@ export async function loadCloudMemories(user: User): Promise<MemoryItem[]> {
   const path = `users/${uid}/memories`;
 
   try {
-    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(50));
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
+    return snap.docs
+      .map((d) => ({ data: d.data(), id: d.id, ts: toTimestampMs(d.data().updatedAt) }))
+      .sort((a, b) => b.ts - a.ts)
+      .map(({ data, id }) => ({
+        id,
         category: (data.category as MemoryCategory) || 'saved_facts',
         title: String(data.title || 'Untitled'),
         content: String(data.content || ''),
         priority: typeof data.priority === 'number' ? data.priority : 3,
         embedding: Array.isArray(data.embedding) ? data.embedding : undefined,
         updatedAt: 'Synced',
-      };
-    });
+      }));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -148,16 +203,22 @@ export async function loadCloudConversations(user: User): Promise<Conversation[]
   const convPath = `users/${uid}/conversations`;
 
   try {
-    const q = query(collection(db, convPath), orderBy('updatedAt', 'desc'), limit(25));
+    const q = query(collection(db, convPath), where('ownerId', '==', uid), limit(25));
     const snap = await getDocs(q);
+    const orderedDocs = [...snap.docs].sort(
+      (a, b) => toTimestampMs(b.data().updatedAt) - toTimestampMs(a.data().updatedAt)
+    );
     const results = await Promise.all(
-      snap.docs.map(async (d): Promise<Conversation> => {
+      orderedDocs.map(async (d): Promise<Conversation> => {
         const data = d.data();
         const msgPath = `users/${uid}/conversations/${d.id}/messages`;
         const msgSnap = await getDocs(
-          query(collection(db, msgPath), orderBy('createdAt', 'asc'), limit(50))
+          query(collection(db, msgPath), where('ownerId', '==', uid), limit(50))
         );
-        const messages: ChatMessage[] = msgSnap.docs.map((md) => {
+        const orderedMsgs = [...msgSnap.docs].sort(
+          (a, b) => toTimestampMs(a.data().createdAt) - toTimestampMs(b.data().createdAt)
+        );
+        const messages: ChatMessage[] = orderedMsgs.map((md) => {
           const m = md.data();
           return {
             id: md.id,
@@ -175,7 +236,7 @@ export async function loadCloudConversations(user: User): Promise<Conversation[]
           title: String(data.title || 'Untitled Chat'),
           pinned: Boolean(data.pinned),
           projectId: typeof data.projectId === 'string' ? data.projectId : null,
-          updatedAt: Date.now(),
+          updatedAt: toTimestampMs(data.updatedAt) || Date.now(),
           messages,
         };
       })
@@ -276,7 +337,7 @@ export async function deleteCloudConversation(user: User, conversationId: string
 
   try {
     // Cascade-delete child message documents so no orphaned records remain
-    const msgSnap = await getDocs(query(collection(db, msgPath), limit(200)));
+    const msgSnap = await getDocs(query(collection(db, msgPath), where('ownerId', '==', uid), limit(200)));
     if (!msgSnap.empty) {
       await Promise.all(
         msgSnap.docs.map((md) => deleteDoc(doc(db, 'users', uid, 'conversations', convId, 'messages', md.id)))
@@ -294,17 +355,17 @@ export async function loadCloudProjects(user: User): Promise<ProjectItem[]> {
   const path = `users/${uid}/projects`;
 
   try {
-    const snap = await getDocs(query(collection(db, path), limit(50)));
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
+    const snap = await getDocs(query(collection(db, path), where('ownerId', '==', uid), limit(50)));
+    return snap.docs
+      .map((d) => ({ data: d.data(), id: d.id, ts: toTimestampMs(d.data().updatedAt) }))
+      .sort((a, b) => b.ts - a.ts)
+      .map(({ data, id, ts }) => ({
+        id,
         name: String(data.name || 'Project'),
         description: String(data.description || ''),
         systemPrompt: String(data.systemPrompt || ''),
-        createdAt: Date.now(),
-      };
-    });
+        createdAt: ts || Date.now(),
+      }));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -382,19 +443,19 @@ export async function loadCloudFeedback(user: User): Promise<FeedbackEntry[]> {
   const path = `users/${uid}/feedback`;
 
   try {
-    const snap = await getDocs(query(collection(db, path), orderBy('createdAt', 'desc'), limit(25)));
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
+    const snap = await getDocs(query(collection(db, path), where('ownerId', '==', uid), limit(25)));
+    return snap.docs
+      .map((d) => ({ data: d.data(), id: d.id, ts: toTimestampMs(d.data().createdAt) }))
+      .sort((a, b) => b.ts - a.ts)
+      .map(({ data, id }) => ({
+        id,
         conversationId: String(data.conversationId || ''),
         messageId: String(data.messageId || ''),
-        rating: data.rating === 'down' ? 'down' : 'up',
+        rating: (data.rating === 'down' ? 'down' : 'up') as FeedbackEntry['rating'],
         note: typeof data.note === 'string' ? data.note : undefined,
         modelLabel: typeof data.modelLabel === 'string' ? data.modelLabel : undefined,
         createdAt: 'Synced',
-      };
-    });
+      }));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
