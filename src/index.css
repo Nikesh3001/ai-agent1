@@ -106,67 +106,6 @@
   font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 24;
 }
 
-@keyframes nexus-pulse-ring {
-  0% {
-    transform: scale(0.95);
-    opacity: 0.75;
-  }
-  70% {
-    transform: scale(2.1);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(2.1);
-    opacity: 0;
-  }
-}
-
-@keyframes nexus-scan-sweep {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(220%);
-  }
-}
-
-@keyframes nexus-soft-breathe {
-  0%, 100% {
-    opacity: 0.85;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-.nexus-pulse-ring {
-  animation: nexus-pulse-ring 2.2s cubic-bezier(0.24, 0, 0.38, 1) infinite;
-}
-
-.nexus-scan-sweep {
-  animation: nexus-scan-sweep 4.8s ease-in-out infinite;
-}
-
-.nexus-breathe {
-  animation: nexus-soft-breathe 2.8s ease-in-out infinite;
-}
-
-.nexus-glow-emerald {
-  box-shadow: 0 0 10px rgba(78, 222, 163, 0.45), 0 0 22px rgba(78, 222, 163, 0.16);
-}
-
-.nexus-glow-amber {
-  box-shadow: 0 0 10px rgba(255, 185, 95, 0.45), 0 0 22px rgba(255, 185, 95, 0.16);
-}
-
-.nexus-glow-violet {
-  box-shadow: 0 0 10px rgba(210, 187, 255, 0.42), 0 0 20px rgba(124, 58, 237, 0.2);
-}
-
-.nexus-glow-sky {
-  box-shadow: 0 0 10px rgba(173, 198, 255, 0.42), 0 0 20px rgba(5, 102, 217, 0.18);
-}
-
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -3,10 +3,9 @@ import { formatAuthError, signInWithGitHub, signInWithGoogle } from '../lib/fire
 
 interface LoginPageProps {
   onSuccess: () => void;
-  onContinueLocal?: () => void;
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onContinueLocal }) => {
+export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const [loadingProvider, setLoadingProvider] = useState<'google' | 'github' | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
@@ -129,28 +128,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onContinueLocal
             </button>
           </div>
 
-          {onContinueLocal && (
-            <>
-              <div className="flex items-center gap-3 text-[11px] text-on-surface-variant/80">
-                <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
-                <span>or</span>
-                <span className="flex-1 h-px bg-outline-variant/60" aria-hidden="true" />
-              </div>
-
-              <button
-                type="button"
-                onClick={onContinueLocal}
-                className="w-full h-10 px-4 rounded-lg bg-transparent border border-outline-variant/70 hover:bg-surface-container text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-              >
-                Continue in Local Workspace
-              </button>
-            </>
-          )}
-
           <p className="text-[11px] leading-relaxed text-on-surface-variant/80 text-center">
-            {onContinueLocal
-              ? 'Cloud sync requires a verified account email. Local Workspace keeps your data strictly in this browser.'
-              : 'Sign in with a verified account to access NEXUS AI and sync your workspace.'}
+            Sign in with a verified account to access NEXUS AI and sync your workspace.
           </p>
         </div>
       </main>

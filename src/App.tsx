@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeScreen } from './components/WelcomeScreen';
@@ -415,7 +415,8 @@ export default function App() {
       historyMessages: ChatMessage[],
       assistantMsgId: string,
       toolUsed: ToolId | null,
-      projectPrompt?: string
+      projectPrompt?: string,
+      onStreamDelta?: (partialText: string) => void
     ): Promise<string> => {
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -437,15 +438,15 @@ export default function App() {
         );
 
       let collectedSecurityReport: SecurityPipelineReport | undefined;
+      const authHeaders = await getAuthHeaders();
 
       if (settings.memoryEnabled && memories.length > 0 && trimmedQuery && !isSimpleGreeting) {
-        const hasCloudEmbeddings = memories.some(
-          (m) => Array.isArray(m.embedding) && m.embedding.length > 128
-        );
-        const authHdrs = await getAuthHeaders();
+        const hasCloudEmbeddings =
+          toolUsed !== 'Voice Mode' &&
+          memories.some((m) => Array.isArray(m.embedding) && m.embedding.length > 128);
         const queryVec = hasCloudEmbeddings
           ? await Promise.race([
-              generateMemoryEmbedding(trimmedQuery, authHdrs),
+              generateMemoryEmbedding(trimmedQuery, authHeaders),
               new Promise<number[]>((resolve) =>
                 setTimeout(() => resolve(computeLocalVector(trimmedQuery)), 400)
               ),
@@ -484,7 +485,6 @@ export default function App() {
       }
 
       try {
-        const authHeaders = await getAuthHeaders();
         const response = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -585,9 +585,11 @@ export default function App() {
             if (eventName === 'delta' && parsed.text) {
               accumulatedText += parsed.text;
               updateAssistantMsg({ content: accumulatedText, isStreaming: true });
+              onStreamDelta?.(accumulatedText);
             } else if (eventName === 'replace_content' && typeof parsed.text === 'string') {
               accumulatedText = parsed.text;
               updateAssistantMsg({ content: accumulatedText, isStreaming: true });
+              onStreamDelta?.(accumulatedText);
             } else if (eventName === 'security' && parsed.report) {
               collectedSecurityReport = parsed.report as SecurityPipelineReport;
               updateAssistantMsg({ securityReport: collectedSecurityReport });
@@ -656,7 +658,8 @@ export default function App() {
   const handleSendMessage = async (
     overrideText?: string,
     overrideTool?: ToolId | null,
-    overrideAttachments?: AttachmentItem[]
+    overrideAttachments?: AttachmentItem[],
+    onStreamDelta?: (partialText: string) => void
   ) => {
     const promptText = (overrideText !== undefined ? overrideText : composerValue).trim();
     const currentAttachments =
@@ -750,7 +753,8 @@ export default function App() {
       historyForApi,
       assistantMsgId,
       toolForTurn,
-      proj?.systemPrompt
+      proj?.systemPrompt,
+      onStreamDelta
     );
 
     if (isBrandNewConversation && promptText.split(/\s+/).length >= 3) {
@@ -1389,14 +1393,7 @@ export default function App() {
           <>
             <main className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-6 sm:py-8">
               {isShowingWelcome || !activeConversation ? (
-                <WelcomeScreen
-                  userName={settings.userName}
-                  onSelectStarter={(prompt, suggestedTool) => {
-                    setComposerValue(prompt);
-                    if (suggestedTool) setActiveTool(suggestedTool);
-                    setTimeout(() => composerInputRef.current?.focus(), 20);
-                  }}
-                />
+                <WelcomeScreen userName={settings.userName} />
               ) : (
                 <ChatMessageList
                   messages={activeConversation.messages}
@@ -1669,8 +1666,8 @@ export default function App() {
         autoSpeak={settings.voiceAutoSpeak}
         voiceRate={settings.voiceRate}
         onClose={() => setIsVoiceModalOpen(false)}
-        onSendVoicePrompt={async (text) => {
-          const reply = await handleSendMessage(text, 'Voice Mode');
+        onSendVoicePrompt={async (text, onDelta) => {
+          const reply = await handleSendMessage(text, 'Voice Mode', undefined, onDelta);
           return reply || '';
         }}
       />

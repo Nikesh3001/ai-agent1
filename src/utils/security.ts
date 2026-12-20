@@ -227,7 +227,7 @@ function sanitizeSvgFallbackStrict(rawSvg: string): string | null {
   let rootSeen = false;
   const rebuilt = work
     .replace(/<scr(?:ipt)?\b/gi, '')
-    .replace(/<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g, (full, slash, rawTag, rawAttrs) => {
+    .replace(/<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g, (_full, slash, rawTag, rawAttrs) => {
     const tag = String(rawTag).toLowerCase();
     if (!ALLOWED_SVG_TAGS.has(tag)) return '';
     if (tag === 'svg') rootSeen = true;

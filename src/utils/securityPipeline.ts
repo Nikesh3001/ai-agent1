@@ -55,10 +55,16 @@ export function normalizeForInspection(raw: string): {
 
   const decodedPayloads: string[] = [];
 
-  // Safely inspect standalone Base64 blobs (24–1200 chars) for hidden instructions
-  const b64Matches = normalized.match(/\b[A-Za-z0-9+/]{24,800}={0,2}\b/g) || [];
-  for (const candidate of b64Matches.slice(0, 5)) {
+  // Safely inspect standalone Base64 blobs (24–800 chars, including = / == padding) for hidden instructions
+  const b64Matches: string[] = [];
+  const b64Regex = /(?:^|[\s"'(\[:;,])([A-Za-z0-9+/]{24,800}={0,2})(?=$|[\s"')\],;.!?])/g;
+  let b64Match: RegExpExecArray | null;
+  while ((b64Match = b64Regex.exec(normalized)) !== null && b64Matches.length < 5) {
+    const candidate = b64Match[1];
     if (!/[+/=]/.test(candidate) && candidate.length % 4 !== 0) continue;
+    b64Matches.push(candidate);
+  }
+  for (const candidate of b64Matches) {
     try {
       let decoded = '';
       if (typeof Buffer !== 'undefined') {

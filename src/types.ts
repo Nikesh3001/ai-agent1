@@ -245,40 +245,6 @@ export interface SecurityPipelineReport {
   reason: string;
 }
 
-export interface SecurityEvent {
-  id: string;
-  timestamp: string;
-  endpoint: string;
-  authMode: 'firebase_verified' | 'local_preview';
-  riskLevel: SecurityRiskLevel;
-  riskScore: number;
-  action: SecurityAction;
-  categories: SecurityThreatCategory[];
-  redactionCount: number;
-  detectionLatencyMs: number;
-  modelLatencyMs?: number;
-  estimatedInputTokens?: number;
-  estimatedOutputTokens?: number;
-  summary: string;
-  blocked?: boolean;
-}
-
-export interface SecurityMetricsSummary {
-  totalInspected: number;
-  allowed: number;
-  isolated: number;
-  redacted: number;
-  blocked: number;
-  outputRedactions: number;
-  toolValidations: number;
-  avgDetectionLatencyMs: number;
-  avgModelLatencyMs: number;
-  estimatedTokensTotal: number;
-  categoryCounts: Record<string, number>;
-  recentEventsCount: number;
-  authPolicy: 'optional_preview' | 'required';
-}
-
 export interface SecurityBenchmarkCase {
   id: string;
   label: string;

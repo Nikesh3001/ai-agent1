@@ -1,9 +1,7 @@
 import React from 'react';
-import { ToolId } from '../types';
 
 interface WelcomeScreenProps {
   userName: string;
-  onSelectStarter?: (prompt: string, suggestedTool?: ToolId) => void;
 }
 
 function getTimeGreeting(): string {

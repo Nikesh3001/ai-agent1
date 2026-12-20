@@ -37,10 +37,6 @@ export function setActiveStorageScope(uid: string | null): void {
   activeScope = sanitizeScope(uid);
 }
 
-export function getActiveStorageScope(): string | null {
-  return activeScope;
-}
-
 function getScopedKey(name: keyof typeof BASE_STORAGE_KEYS): string {
   const base = BASE_STORAGE_KEYS[name];
   return activeScope ? `${base}:u:${activeScope}` : base;

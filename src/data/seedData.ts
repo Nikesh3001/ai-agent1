@@ -90,50 +90,6 @@ export const AI_TOOLS: ToolDefinition[] = [
   },
 ];
 
-export interface StarterPromptCard {
-  title: string;
-  description: string;
-  prompt: string;
-  icon: string;
-  iconColor: string;
-  suggestedTool?: ToolId;
-}
-
-export const STARTER_PROMPTS: StarterPromptCard[] = [
-  {
-    title: 'Distributed cache architecture',
-    description: 'Design a consistent hashing ring with failover handling.',
-    prompt: 'Design a consistent hashing ring for our distributed Redis cache.',
-    icon: 'arrow_outward',
-    iconColor: 'text-primary',
-    suggestedTool: 'Advanced Reasoning',
-  },
-  {
-    title: 'Run Deep Research',
-    description: 'Synthesize benchmarks on local vector databases with citations.',
-    prompt: 'Synthesize recent benchmarks on local vector databases.',
-    icon: 'science',
-    iconColor: 'text-secondary',
-    suggestedTool: 'Deep Research',
-  },
-  {
-    title: 'Code & refactor',
-    description: 'Implement an async token-bucket rate limiter with tests.',
-    prompt: 'Write a token-bucket rate limiter in Python asyncio.',
-    icon: 'code',
-    iconColor: 'text-secondary',
-    suggestedTool: 'Code Execution',
-  },
-  {
-    title: 'Analyze documents',
-    description: 'Extract action items and risks from uploaded PDFs.',
-    prompt: 'Summarize key risks from the Q4 engineering review PDF.',
-    icon: 'description',
-    iconColor: 'text-primary',
-    suggestedTool: 'Document Analysis',
-  },
-];
-
 export interface ModelCategoryDef {
   id: ModelMode;
   category: string;
