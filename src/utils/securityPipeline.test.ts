@@ -18,9 +18,11 @@ import {
   isAllowedBinaryMime,
   isAllowedRasterImageMime,
   isPrivateOrLoopbackHost,
+  isValidBase64Payload,
   sanitizeFilename,
   sanitizeSvgMarkup,
   toSafeHttpUrl,
+  verifyBinaryMagicBytes,
 } from './security';
 import { evaluateMathExpression } from './mathEvaluator';
 
@@ -180,6 +182,25 @@ test('binary and raster image MIME allowlist blocks SVG and active documents', (
   assert.equal(isAllowedBinaryMime('application/pdf'), true);
   assert.equal(isAllowedBinaryMime('image/svg+xml'), false);
   assert.equal(isAllowedBinaryMime('text/html'), false);
+
+  // Magic-byte verification blocks spoofed content disguised with allowed MIME types
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]).toString('base64');
+  const jpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString('base64');
+  const gifB64 = Buffer.from('GIF89a\x01\x00\x01\x00', 'binary').toString('base64');
+  const webpB64 = Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 ', 'binary').toString('base64');
+  const pdfB64 = Buffer.from('%PDF-1.7\n1 0 obj', 'utf8').toString('base64');
+  const spoofedSvgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8').toString('base64');
+  const spoofedHtmlB64 = Buffer.from('<!doctype html><script>alert(1)</script>', 'utf8').toString('base64');
+
+  assert.equal(verifyBinaryMagicBytes('image/png', pngB64), true);
+  assert.equal(verifyBinaryMagicBytes('image/jpeg', jpegB64), true);
+  assert.equal(verifyBinaryMagicBytes('image/gif', gifB64), true);
+  assert.equal(verifyBinaryMagicBytes('image/webp', webpB64), true);
+  assert.equal(verifyBinaryMagicBytes('application/pdf', pdfB64), true);
+  assert.equal(verifyBinaryMagicBytes('image/png', spoofedSvgB64), false);
+  assert.equal(verifyBinaryMagicBytes('image/jpeg', spoofedHtmlB64), false);
+  assert.equal(verifyBinaryMagicBytes('application/pdf', spoofedHtmlB64), false);
+  assert.equal(verifyBinaryMagicBytes('image/svg+xml', pngB64), false);
 });
 
 test('markdown link sanitizer consumes balanced parentheses without leaking trailing paren', () => {
@@ -202,3 +223,59 @@ test('combined agent step title/description injection is detected and isolated',
   assert.ok(wrapped.includes('&lt;/agent_step&gt;'));
 });
 
+test('hardened SSRF host checks block IPv6-mapped hex, octal, short-form, and trailing-dot bypasses', () => {
+  assert.equal(isPrivateOrLoopbackHost('localhost.'), true);
+  assert.equal(isPrivateOrLoopbackHost('0177.0.0.1'), true);
+  assert.equal(isPrivateOrLoopbackHost('127.1'), true);
+  assert.equal(isPrivateOrLoopbackHost('::ffff:172.16.0.1'), true);
+  assert.equal(isPrivateOrLoopbackHost('::ffff:100.64.0.1'), true);
+  assert.equal(isPrivateOrLoopbackHost('::ffff:0.0.0.0'), true);
+  // WHATWG URL normalized hex forms
+  assert.equal(toSafeHttpUrl('http://[::ffff:127.0.0.1]/admin', { blockPrivateHosts: true }), null);
+  assert.equal(toSafeHttpUrl('http://[::ffff:169.254.169.254]/latest', { blockPrivateHosts: true }), null);
+  assert.equal(toSafeHttpUrl('http://[::ffff:172.16.5.4]/', { blockPrivateHosts: true }), null);
+  // Public hosts remain allowed
+  assert.equal(isPrivateOrLoopbackHost('example.com'), false);
+  assert.equal(isPrivateOrLoopbackHost('8.8.8.8'), false);
+  assert.equal(toSafeHttpUrl('https://en.wikipedia.org/wiki/Foo_(bar)', { blockPrivateHosts: true }), 'https://en.wikipedia.org/wiki/Foo_(bar)');
+});
+
+test('isValidBase64Payload rejects corrupted non-base64 bodies and accepts valid base64', () => {
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).toString('base64');
+  assert.equal(isValidBase64Payload(validPng), true);
+  assert.equal(isValidBase64Payload(validPng + '<script>alert(1)</script>'), false);
+  assert.equal(isValidBase64Payload('abc'), false);
+});
+
+test('math round() rejects extreme precision exponents while keeping valid rounding', () => {
+  assert.equal(evaluateMathExpression('round(3.14159, 2)').value, 3.14);
+  assert.equal(evaluateMathExpression('round(1, 1000)').ok, false);
+  assert.equal(evaluateMathExpression('round(1, 1e308)').ok, false);
+});
+
+test('dynamic runtime canary tokens are redacted across output, verification, and agent plans', () => {
+  const runtimeCanary = 'NX_DEADBEEF1234567890ABCDEF';
+  const out = validateAndSanitizeOutput(`Leaked token: ${runtimeCanary}`, [runtimeCanary]);
+  assert.equal(out.redacted, true);
+  assert.ok(!out.safeText.includes(runtimeCanary));
+
+  const ver = validateVerificationPayload(
+    {
+      status: 'caution',
+      summary: `Summary referencing ${runtimeCanary}`,
+      facts: [],
+      assumptions: [],
+      estimates: [],
+      uncertaintyNotes: [],
+      calculationCheck: 'OK',
+    },
+    [runtimeCanary]
+  );
+  assert.ok(!ver.summary.includes(runtimeCanary));
+
+  const plan = validateAgentPlanPayload(
+    [{ title: `Step ${runtimeCanary}`, description: 'Run check', tool: 'Code Analysis', requiresApproval: false }],
+    [runtimeCanary]
+  );
+  assert.ok(!plan[0].title.includes(runtimeCanary));
+});

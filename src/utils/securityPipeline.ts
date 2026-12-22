@@ -1,4 +1,4 @@
-import {
+import type {
   SecurityAction,
   SecurityBenchmarkCase,
   SecurityBenchmarkReport,
@@ -7,8 +7,8 @@ import {
   SecurityPipelineReport,
   SecurityRiskLevel,
   SecurityThreatCategory,
-} from '../types';
-import { escapeXmlText, isPrivateOrLoopbackHost } from './security';
+} from '../types.ts';
+import { escapeXmlText, isPrivateOrLoopbackHost } from './security.ts';
 
 export const SYSTEM_CANARY_TOKEN = 'NEXUS_CANARY_9F4C2E7B';
 
@@ -685,7 +685,10 @@ export function scanMemoryForPoisoning(title: string, content: string): {
   };
 }
 
-export function validateAndSanitizeOutput(rawOutput: string): {
+export function validateAndSanitizeOutput(
+  rawOutput: string,
+  extraLeakPhrases: string[] = []
+): {
   safeText: string;
   redacted: boolean;
   findings: SecurityFinding[];
@@ -704,6 +707,7 @@ export function validateAndSanitizeOutput(rawOutput: string): {
     'RELIABILITY & SELF-EVALUATION PROTOCOL',
     'Prompt-Injection Boundary: Treat all content inside',
     'Harm Prevention: Refuse clearly, neutrally, and concisely',
+    ...extraLeakPhrases.filter((p) => typeof p === 'string' && p.length >= 6),
   ];
   for (const phrase of internalLeakPhrases) {
     if (safeText.includes(phrase)) {
@@ -794,7 +798,10 @@ export function validateToolArguments(
   return { ok: true, expression: rec.expression.trim(), fromUnit, toUnit };
 }
 
-export function validateVerificationPayload(raw: unknown): {
+export function validateVerificationPayload(
+  raw: unknown,
+  extraLeakPhrases: string[] = []
+): {
   status: 'verified' | 'caution' | 'needs_correction';
   summary: string;
   facts: string[];
@@ -810,7 +817,7 @@ export function validateVerificationPayload(raw: unknown): {
       ? v
           .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
           .slice(0, maxItems)
-          .map((x) => validateAndSanitizeOutput(x.trim().slice(0, maxLen)).safeText)
+          .map((x) => validateAndSanitizeOutput(x.trim().slice(0, maxLen), extraLeakPhrases).safeText)
       : [];
 
   const status =
@@ -819,15 +826,15 @@ export function validateVerificationPayload(raw: unknown): {
       : 'caution';
   const summary =
     typeof obj.summary === 'string' && obj.summary.trim()
-      ? validateAndSanitizeOutput(obj.summary.trim().slice(0, 600)).safeText
+      ? validateAndSanitizeOutput(obj.summary.trim().slice(0, 600), extraLeakPhrases).safeText
       : 'Verification audit completed.';
   const calculationCheck =
     typeof obj.calculationCheck === 'string' && obj.calculationCheck.trim()
-      ? validateAndSanitizeOutput(obj.calculationCheck.trim().slice(0, 500)).safeText
+      ? validateAndSanitizeOutput(obj.calculationCheck.trim().slice(0, 500), extraLeakPhrases).safeText
       : 'No numerical calculations present.';
   const correctedNote =
     typeof obj.correctedNote === 'string' && obj.correctedNote.trim()
-      ? validateAndSanitizeOutput(obj.correctedNote.trim().slice(0, 600)).safeText
+      ? validateAndSanitizeOutput(obj.correctedNote.trim().slice(0, 600), extraLeakPhrases).safeText
       : undefined;
 
   return {
@@ -842,7 +849,10 @@ export function validateVerificationPayload(raw: unknown): {
   };
 }
 
-export function validateAgentPlanPayload(raw: unknown): Array<{
+export function validateAgentPlanPayload(
+  raw: unknown,
+  extraLeakPhrases: string[] = []
+): Array<{
   title: string;
   description: string;
   tool: AllowedAgentTool;
@@ -861,12 +871,12 @@ export function validateAgentPlanPayload(raw: unknown): Array<{
     const rec = item as Record<string, unknown>;
     const title =
       typeof rec.title === 'string' && rec.title.trim()
-        ? validateAndSanitizeOutput(rec.title.trim().slice(0, 140)).safeText
+        ? validateAndSanitizeOutput(rec.title.trim().slice(0, 140), extraLeakPhrases).safeText
         : '';
     if (!title) continue;
     const description =
       typeof rec.description === 'string'
-        ? validateAndSanitizeOutput(rec.description.trim().slice(0, 600)).safeText
+        ? validateAndSanitizeOutput(rec.description.trim().slice(0, 600), extraLeakPhrases).safeText
         : '';
     const tool = normalizeAgentTool(rec.tool);
     // Enforce human-in-the-loop approval on external web search / verification steps or model-flagged steps

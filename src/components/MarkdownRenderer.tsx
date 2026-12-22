@@ -153,8 +153,8 @@ function parseBlocks(markdown: string): BlockNode[] {
 }
 
 function renderInline(text: string): React.ReactNode[] {
-  // Split on inline code `...`, bold **...**, italic *...*, and markdown links [label](url)
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+  // Split on inline code `...`, bold **...**, italic *...*, and markdown links [label](url) including balanced parens
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/(?:[^\s()]+|\([^\s()]*\))+\))/g;
   const parts = text.split(tokenRegex);
 
   return parts.map((part, idx) => {
@@ -183,7 +183,7 @@ function renderInline(text: string): React.ReactNode[] {
         </em>
       );
     }
-    const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
+    const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)$/);
     if (linkMatch) {
       const safeHref = toSafeHttpUrl(linkMatch[2]);
       if (!safeHref) return <React.Fragment key={idx}>{linkMatch[1]}</React.Fragment>;
@@ -570,11 +570,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
                 : block.level === 2
                 ? 'text-[18px] leading-[24px]'
                 : 'text-[16px] leading-[22px]';
+            const HeadingTag = block.level === 1 ? 'h2' : block.level === 2 ? 'h3' : 'h4';
             return (
-              <h3 key={index} className={`font-headline font-semibold text-on-surface ${sizeClass} mt-1`}>
+              <HeadingTag key={index} className={`font-headline font-semibold text-on-surface ${sizeClass} mt-1`}>
                 {renderInline(block.text)}
                 {cursor}
-              </h3>
+              </HeadingTag>
             );
           }
 

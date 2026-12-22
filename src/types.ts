@@ -71,6 +71,7 @@ export interface ChatMessage {
   retrievedMemories?: RetrievedMemoryRef[];
   verification?: VerificationReport;
   securityReport?: SecurityPipelineReport;
+  usage?: MessageTokenUsage;
 }
 
 export interface Conversation {
@@ -299,5 +300,67 @@ export interface SecurityBenchmarkReport {
   normalTaskSuccessRate: number;
   avgDetectionLatencyMs: number;
   results: SecurityBenchmarkResult[];
+}
+
+export type TokenUsageSource = 'provider' | 'estimated';
+export type TokenUsageStatus = 'completed' | 'failed' | 'interrupted';
+export type TokenUsageEndpoint = 'chat' | 'verify' | 'agent_plan' | 'agent_step' | 'title';
+export type TokenLimitScope = 'daily' | 'monthly';
+
+export interface MessageTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens?: number;
+  totalTokens: number;
+  source: TokenUsageSource;
+  model?: string;
+}
+
+export interface TokenUsageTransaction {
+  id: string;
+  requestId: string;
+  userId: string;
+  conversationId: string | null;
+  endpoint: TokenUsageEndpoint;
+  provider: string;
+  model: string;
+  source: TokenUsageSource;
+  status: TokenUsageStatus;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  toolUseTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  timestamp: string;
+  errorReason?: string;
+}
+
+export interface TokenUsageSnapshot {
+  userId: string;
+  monthlyAllowance: number;
+  dailyLimit: number;
+  warningThresholdPct: number;
+  usedMonthly: number;
+  remainingMonthly: number;
+  monthlyUsagePct: number;
+  usedDaily: number;
+  remainingDaily: number;
+  dailyUsagePct: number;
+  reservedTokens: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalThoughtTokens: number;
+  totalTokensAllTime: number;
+  dailyRequestCount: number;
+  monthlyRequestCount: number;
+  warningActive: boolean;
+  warningScope: TokenLimitScope | null;
+  limitReached: boolean;
+  limitScope: TokenLimitScope | null;
+  nextDailyResetAt: string;
+  nextMonthlyResetAt: string;
+  updatedAt: string;
+  recentTransactions: TokenUsageTransaction[];
 }
 

@@ -95,7 +95,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                       onClick={() => onPreviewAttachment(att)}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface-container-high border border-outline-variant hover:border-primary text-xs text-on-surface-variant hover:text-on-surface transition-colors"
                     >
-                      {att.previewUrl ? (
+                      {att.previewUrl && att.mimeType.startsWith('image/') ? (
                         <img
                           src={att.previewUrl}
                           alt={att.name}
@@ -104,7 +104,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                         />
                       ) : (
                         <span className="material-symbols-outlined text-sm text-secondary" aria-hidden="true">
-                          description
+                          {att.mimeType.startsWith('audio/') ? 'graphic_eq' : 'description'}
                         </span>
                       )}
                       <span className="truncate max-w-[160px]">{att.name}</span>
@@ -216,6 +216,22 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                 <span className="font-mono text-[12px] leading-[16px] text-on-surface-variant tabular-nums">
                   {msg.timestamp}
                 </span>
+                {msg.usage && msg.usage.totalTokens > 0 && (
+                  <>
+                    <span className="text-on-surface-variant text-xs" aria-hidden="true">
+                      ·
+                    </span>
+                    <span
+                      className="font-mono text-[11px] leading-[16px] text-on-surface-variant tabular-nums"
+                      title={`Input: ${msg.usage.inputTokens.toLocaleString()} · Output: ${msg.usage.outputTokens.toLocaleString()}${
+                        msg.usage.thoughtTokens ? ` · Thought: ${msg.usage.thoughtTokens.toLocaleString()}` : ''
+                      } (${msg.usage.source === 'provider' ? 'Provider reported' : 'Estimated fallback'})`}
+                    >
+                      {msg.usage.totalTokens.toLocaleString()} tok
+                      {msg.usage.source === 'estimated' ? ' est.' : ''}
+                    </span>
+                  </>
+                )}
               </div>
 
               {/* Semantic Memory Attribution */}

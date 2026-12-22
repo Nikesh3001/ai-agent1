@@ -25,7 +25,10 @@ const FUNCTIONS: Record<string, (...args: number[]) => number> = {
   sqrt: (x) => Math.sqrt(x),
   abs: (x) => Math.abs(x),
   round: (x, d = 0) => {
-    const f = Math.pow(10, d);
+    if (!Number.isFinite(d) || Math.abs(d) > 100) {
+      throw new Error('Rounding precision must be between -100 and 100.');
+    }
+    const f = Math.pow(10, Math.trunc(d));
     return Math.round(x * f) / f;
   },
   floor: (x) => Math.floor(x),

@@ -254,7 +254,7 @@ function sanitizeSvgFallbackStrict(rawSvg: string): string | null {
 }
 
 export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -270,25 +270,57 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv4 dotted quad check
-  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+  const isPrivateIpv4Octets = (a: number, b: number): boolean => {
     if (a === 10 || a === 127 || a === 0) return true;
     if (a === 169 && b === 254) return true; // link-local & cloud metadata
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    return false;
+  };
+
+  // IPv4 dotted quad check (including octal/leading-zero notation like 0177.0.0.1 and hex octets like 0x7f.0.0.1)
+  const ipv4 = host.match(/^(0x[0-9a-f]+|\d{1,4})\.(0x[0-9a-f]+|\d{1,4})\.(0x[0-9a-f]+|\d{1,4})\.(0x[0-9a-f]+|\d{1,4})$/);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map((part) => {
+      if (part.startsWith('0x')) return parseInt(part, 16);
+      if (part.length > 1 && part.startsWith('0')) {
+        return /^[0-7]+$/.test(part) ? parseInt(part, 8) : NaN;
+      }
+      return Number(part);
+    });
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    if (isPrivateIpv4Octets(octets[0], octets[1])) return true;
   }
 
-  // Decimal/hex integer IPv4 obfuscation (e.g. http://2130706433 or 0x7f000001)
-  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) {
+  // Decimal/hex integer or short-form IPv4 obfuscation (e.g. 2130706433, 0x7f000001, 127.1)
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host) || /^(?:0[0-7]*|\d+)(?:\.(?:0[0-7]*|\d+)){1,2}$/.test(host)) {
     return true;
   }
 
-  // IPv6 private/link-local/mapped ranges
-  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('::ffff:127.') || host.startsWith('::ffff:10.') || host.startsWith('::ffff:169.254.') || host.startsWith('::ffff:192.168.')) {
+  // IPv6 private/link-local/mapped ranges (both dotted and hex-normalized by WHATWG URL)
+  if (
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd')
+  ) {
     return true;
+  }
+
+  const mappedDotted = host.match(/^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (mappedDotted) {
+    const a = Number(mappedDotted[1]);
+    const b = Number(mappedDotted[2]);
+    if (isPrivateIpv4Octets(a, b)) return true;
+  }
+
+  // WHATWG URL converts ::ffff:127.0.0.1 to ::ffff:7f00:1
+  const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const a = (hi >> 8) & 0xff;
+    const b = hi & 0xff;
+    if (isPrivateIpv4Octets(a, b)) return true;
   }
 
   return false;
@@ -360,20 +392,155 @@ export const ALLOWED_RASTER_IMAGE_MIMES = new Set([
   'image/gif',
 ]);
 
+export const ALLOWED_AUDIO_ATTACHMENT_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+]);
+
 export const ALLOWED_BINARY_ATTACHMENT_MIMES = new Set([
   ...ALLOWED_RASTER_IMAGE_MIMES,
+  ...ALLOWED_AUDIO_ATTACHMENT_MIMES,
   'application/pdf',
 ]);
 
 export function normalizeMimeType(mime: string): string {
-  return (mime || '').split(';')[0].trim().toLowerCase();
+  const norm = (mime || '').split(';')[0].trim().toLowerCase();
+  if (norm === 'audio/x-m4a' || norm === 'audio/m4a') return 'audio/mp4';
+  if (norm === 'audio/wave' || norm === 'audio/x-wav') return 'audio/wav';
+  return norm;
 }
 
 export function isAllowedRasterImageMime(mime: string): boolean {
   return ALLOWED_RASTER_IMAGE_MIMES.has(normalizeMimeType(mime));
 }
 
+export function isAllowedAudioMime(mime: string): boolean {
+  return ALLOWED_AUDIO_ATTACHMENT_MIMES.has(normalizeMimeType(mime));
+}
+
 export function isAllowedBinaryMime(mime: string): boolean {
   return ALLOWED_BINARY_ATTACHMENT_MIMES.has(normalizeMimeType(mime));
+}
+
+function decodeBase64PrefixBytes(dataBase64: string, maxBytes = 16): Uint8Array | null {
+  if (typeof dataBase64 !== 'string') return null;
+  const cleaned = dataBase64.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length < 8) return null;
+  // Decode only the prefix needed for magic-byte inspection (4 base64 chars -> 3 bytes)
+  const prefixChars = Math.ceil(maxBytes / 3) * 4;
+  const slice = cleaned.slice(0, prefixChars);
+  if (!/^[A-Za-z0-9+/=]+$/.test(slice)) return null;
+  try {
+    if (typeof Buffer !== 'undefined') {
+      return new Uint8Array(Buffer.from(slice, 'base64'));
+    }
+    const bin = atob(slice);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidBase64Payload(dataBase64: string): boolean {
+  if (typeof dataBase64 !== 'string') return false;
+  const trimmed = dataBase64.trim();
+  if (trimmed.length < 8) return false;
+  // Allow standard base64 alphabet with optional whitespace/line breaks and trailing padding
+  return /^[A-Za-z0-9+/\s]+={0,2}$/.test(trimmed);
+}
+
+export function verifyBinaryMagicBytes(mime: string, dataBase64: string): boolean {
+  const norm = normalizeMimeType(mime);
+  if (!ALLOWED_BINARY_ATTACHMENT_MIMES.has(norm)) return false;
+  const bytes = decodeBase64PrefixBytes(dataBase64, 16);
+  if (!bytes || bytes.length < 4) return false;
+
+  switch (norm) {
+    case 'image/png':
+      return (
+        bytes.length >= 8 &&
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47 &&
+        bytes[4] === 0x0d &&
+        bytes[5] === 0x0a &&
+        bytes[6] === 0x1a &&
+        bytes[7] === 0x0a
+      );
+    case 'image/jpeg':
+      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case 'image/gif':
+      return (
+        bytes.length >= 6 &&
+        bytes[0] === 0x47 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x38 &&
+        (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+        bytes[5] === 0x61
+      );
+    case 'image/webp':
+      return (
+        bytes.length >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x45 &&
+        bytes[10] === 0x42 &&
+        bytes[11] === 0x50
+      );
+    case 'application/pdf':
+      return (
+        bytes.length >= 5 &&
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46 &&
+        bytes[4] === 0x2d
+      );
+    case 'audio/webm':
+      // Matroska / WebM EBML header
+      return bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+    case 'audio/ogg':
+      // OggS container header
+      return bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53;
+    case 'audio/wav':
+      return (
+        bytes.length >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x41 &&
+        bytes[10] === 0x56 &&
+        bytes[11] === 0x45
+      );
+    case 'audio/mp4':
+      // ISO BMFF box ("ftyp" at offset 4)
+      return (
+        bytes.length >= 8 &&
+        bytes[4] === 0x66 &&
+        bytes[5] === 0x74 &&
+        bytes[6] === 0x79 &&
+        bytes[7] === 0x70
+      );
+    case 'audio/mpeg':
+      // ID3 tag or MPEG audio frame sync
+      return (
+        (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+        (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+      );
+    default:
+      return false;
+  }
 }
 

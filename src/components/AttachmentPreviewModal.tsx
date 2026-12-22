@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AttachmentItem, ToolId } from '../types';
-import { isAllowedRasterImageMime, sanitizeFilename } from '../utils/security';
+import { isAllowedAudioMime, isAllowedRasterImageMime, sanitizeFilename } from '../utils/security';
 
 interface AttachmentPreviewModalProps {
   attachment: AttachmentItem | null;
@@ -32,11 +32,38 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
     }
   }, [attachment]);
 
+  const audioBlobUrl = useMemo(() => {
+    if (!attachment || !isAllowedAudioMime(attachment.mimeType)) {
+      return null;
+    }
+    if (attachment.previewUrl) return attachment.previewUrl;
+    if (!attachment.dataBase64) return null;
+    try {
+      const byteChars = atob(attachment.dataBase64);
+      const byteNumbers = new Uint8Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteNumbers[i] = byteChars.charCodeAt(i);
+      }
+      const blob = new Blob([byteNumbers], { type: attachment.mimeType });
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  }, [attachment]);
+
   useEffect(() => {
     return () => {
       if (pdfBlobUrl) URL.revokeObjectURL(pdfBlobUrl);
     };
   }, [pdfBlobUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (audioBlobUrl && audioBlobUrl !== attachment?.previewUrl) {
+        URL.revokeObjectURL(audioBlobUrl);
+      }
+    };
+  }, [audioBlobUrl, attachment?.previewUrl]);
 
   useEffect(() => {
     if (!attachment) return;
@@ -51,6 +78,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
 
   const isImage = isAllowedRasterImageMime(attachment.mimeType);
   const isPdf = attachment.mimeType === 'application/pdf';
+  const isAudio = isAllowedAudioMime(attachment.mimeType);
   const defaultTool: ToolId = isImage ? 'Image Understanding' : 'Document Analysis';
 
   const handleSubmitQuestion = (e: React.FormEvent) => {
@@ -76,7 +104,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
         <div className="px-5 py-3.5 bg-surface-container-low border-b border-outline-variant flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="material-symbols-outlined text-lg text-secondary shrink-0" aria-hidden="true">
-              {isImage ? 'image' : isPdf ? 'picture_as_pdf' : 'description'}
+              {isImage ? 'image' : isPdf ? 'picture_as_pdf' : isAudio ? 'graphic_eq' : 'description'}
             </span>
             <span className="font-title text-sm font-semibold text-on-surface truncate">
               {attachment.name}
@@ -129,6 +157,16 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                 </span>
                 <span>Download PDF</span>
               </a>
+            </div>
+          ) : isAudio && audioBlobUrl ? (
+            <div className="w-full max-w-md py-8 px-6 rounded-xl bg-surface-container border border-outline-variant text-center flex flex-col items-center gap-4">
+              <span className="material-symbols-outlined text-4xl text-secondary" aria-hidden="true">
+                graphic_eq
+              </span>
+              <p className="font-title text-sm font-semibold text-on-surface">
+                Recorded Audio Attachment
+              </p>
+              <audio controls src={audioBlobUrl} className="w-full" preload="metadata" />
             </div>
           ) : attachment.textContent ? (
             <pre className="w-full max-h-[54vh] overflow-auto p-4 rounded-lg bg-surface-container border border-outline-variant font-mono text-xs text-on-surface leading-relaxed">

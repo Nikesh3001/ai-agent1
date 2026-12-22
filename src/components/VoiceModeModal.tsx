@@ -22,7 +22,7 @@ const TTS_WATCHDOG_MS = 10_000;
 /** Backoff caps for seamless SpeechRecognition restart after premature browser stop. */
 const RESTART_BACKOFF_STEPS_MS = [60, 140, 280, 500];
 /** Short tail delay after AI finishes speaking so room/speaker echo doesn't trigger the mic. */
-const RESUME_LISTENING_DELAY_MS = 180;
+const RESUME_LISTENING_DELAY_MS = 220;
 
 type VoiceState = 'listening' | 'thinking' | 'speaking' | 'error';
 
@@ -36,10 +36,23 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const [status, setStatus] = useState<VoiceState>('listening');
   const [errorHint, setErrorHint] = useState<string | null>(null);
 
-  const recognitionRef = useRef<any>(null);
+  // Store dynamic props in refs so parent re-renders while streaming NEVER tear down the voice session
   const isOpenRef = useRef(isOpen);
+  const autoSpeakRef = useRef(autoSpeak);
+  const voiceRateRef = useRef(voiceRate);
+  const onCloseRef = useRef(onClose);
+  const onSendVoicePromptRef = useRef(onSendVoicePrompt);
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+    autoSpeakRef.current = autoSpeak;
+    voiceRateRef.current = voiceRate;
+    onCloseRef.current = onClose;
+    onSendVoicePromptRef.current = onSendVoicePrompt;
+  });
 
   // Continuous, duplicate-free SpeechRecognition state refs
+  const recognitionRef = useRef<any>(null);
   const shouldKeepListeningRef = useRef(false);
   const committedTextRef = useRef('');
   const sessionFinalRef = useRef('');
@@ -56,15 +69,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const speechSessionRef = useRef(0);
   const ttsQueueRef = useRef<string[]>([]);
   const inFlightUtterancesRef = useRef(0);
+  /** Strong references so Chromium never garbage-collects active utterances before onend fires. */
+  const activeUtterancesRef = useRef<Set<SpeechSynthesisUtterance>>(new Set());
+  const chunkFallbackTimersRef = useRef<Map<SpeechSynthesisUtterance, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
   const streamedSpokenCursorRef = useRef(0);
   const hasQueuedFirstChunkRef = useRef(false);
   const cachedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const streamDoneRef = useRef(false);
   const watchdogRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  useEffect(() => {
-    isOpenRef.current = isOpen;
-  }, [isOpen]);
 
   const clearTimers = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -81,6 +95,13 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     }
   }, []);
 
+  const clearFallbackTimers = useCallback(() => {
+    for (const timer of chunkFallbackTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    chunkFallbackTimersRef.current.clear();
+  }, []);
+
   const stopWatchdog = useCallback(() => {
     if (watchdogRef.current) {
       clearInterval(watchdogRef.current);
@@ -89,7 +110,11 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   }, []);
 
   const startWatchdog = useCallback(() => {
-    if (watchdogRef.current) return;
+    if (watchdogRef.current || typeof navigator === 'undefined') return;
+    // Only apply Chrome's silent-pause keepalive on non-Safari browsers
+    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+    if (isSafari) return;
+
     watchdogRef.current = setInterval(() => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
       const synth = window.speechSynthesis;
@@ -110,13 +135,19 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     inFlightUtterancesRef.current = 0;
     streamDoneRef.current = true;
     hasQueuedFirstChunkRef.current = false;
+    clearFallbackTimers();
+    activeUtterancesRef.current.clear();
     stopWatchdog();
     try {
-      window.speechSynthesis?.cancel?.();
+      const synth = window.speechSynthesis;
+      // Only cancel when actually speaking/pending to avoid Chromium locking the next speak() call
+      if (synth && (synth.speaking || synth.pending)) {
+        synth.cancel();
+      }
     } catch {
       // ignore cancel errors
     }
-  }, [stopWatchdog]);
+  }, [clearFallbackTimers, stopWatchdog]);
 
   const stopRecognition = useCallback(() => {
     shouldKeepListeningRef.current = false;
@@ -130,9 +161,13 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         rec.onend = null;
         rec.onerror = null;
         rec.onstart = null;
-        rec.stop();
+        rec.abort?.();
       } catch {
-        // ignore stop errors on already-ended instance
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
       }
     }
   }, [clearTimers]);
@@ -153,6 +188,86 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
 
       const synth = window.speechSynthesis;
 
+      const speakChunk = (chunkText: string, allowCustomVoice: boolean) => {
+        if (sessionId !== speechSessionRef.current || !isOpenRef.current) return;
+
+        const rate = Math.max(0.7, Math.min(2.0, voiceRateRef.current || 1.0));
+        const utterance = new SpeechSynthesisUtterance(chunkText);
+        utterance.lang = 'en-US';
+        utterance.volume = 1.0;
+        utterance.rate = rate;
+        utterance.pitch = 1.0;
+
+        let usedCustomVoice = false;
+        if (allowCustomVoice) {
+          const voice = cachedVoiceRef.current || selectFastestVoice(synth.getVoices());
+          if (voice) {
+            cachedVoiceRef.current = voice;
+            utterance.voice = voice;
+            usedCustomVoice = true;
+          }
+        }
+
+        let settled = false;
+        const cleanupUtterance = () => {
+          const timer = chunkFallbackTimersRef.current.get(utterance);
+          if (timer) {
+            clearTimeout(timer);
+            chunkFallbackTimersRef.current.delete(utterance);
+          }
+          activeUtterancesRef.current.delete(utterance);
+        };
+
+        const advanceQueue = () => {
+          if (settled || sessionId !== speechSessionRef.current) return;
+          settled = true;
+          cleanupUtterance();
+          inFlightUtterancesRef.current = Math.max(0, inFlightUtterancesRef.current - 1);
+          if (ttsQueueRef.current.length > 0) {
+            pumpTtsQueue(sessionId);
+          } else if (inFlightUtterancesRef.current === 0 && streamDoneRef.current) {
+            stopWatchdog();
+            scheduleResumeListening();
+          }
+        };
+
+        utterance.onstart = () => {
+          if (sessionId !== speechSessionRef.current) return;
+          setStatus('speaking');
+        };
+
+        utterance.onend = () => {
+          advanceQueue();
+        };
+
+        utterance.onerror = () => {
+          if (settled || sessionId !== speechSessionRef.current) return;
+          // Retry once with default system voice if custom voice failed silently
+          if (usedCustomVoice) {
+            settled = true;
+            cleanupUtterance();
+            speakChunk(chunkText, false);
+            return;
+          }
+          advanceQueue();
+        };
+
+        // Safety timer in case a browser silently drops the onend callback
+        const estimatedMs = Math.max(4500, Math.ceil((chunkText.length * 105) / rate) + 3000);
+        const fallbackTimer = setTimeout(() => {
+          advanceQueue();
+        }, estimatedMs);
+        chunkFallbackTimersRef.current.set(utterance, fallbackTimer);
+        activeUtterancesRef.current.add(utterance);
+
+        try {
+          if (synth.paused) synth.resume();
+          synth.speak(utterance);
+        } catch {
+          advanceQueue();
+        }
+      };
+
       while (
         inFlightUtterancesRef.current < MAX_INFLIGHT_UTTERANCES &&
         ttsQueueRef.current.length > 0
@@ -163,48 +278,20 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         inFlightUtterancesRef.current += 1;
         setStatus('speaking');
         startWatchdog();
-
-        const utterance = new SpeechSynthesisUtterance(nextChunk);
-        utterance.rate = Math.max(0.7, Math.min(2.0, voiceRate || 1.0));
-        utterance.pitch = 1.0;
-
-        const voice = cachedVoiceRef.current || selectFastestVoice(synth.getVoices());
-        if (voice) {
-          cachedVoiceRef.current = voice;
-          utterance.voice = voice;
-        }
-
-        const handleComplete = () => {
-          if (sessionId !== speechSessionRef.current) return;
-          inFlightUtterancesRef.current = Math.max(0, inFlightUtterancesRef.current - 1);
-          if (ttsQueueRef.current.length > 0) {
-            pumpTtsQueue(sessionId);
-          } else if (inFlightUtterancesRef.current === 0 && streamDoneRef.current) {
-            stopWatchdog();
-            scheduleResumeListening();
-          }
-        };
-
-        utterance.onend = handleComplete;
-        utterance.onerror = handleComplete;
-
-        try {
-          if (synth.paused) synth.resume();
-          synth.speak(utterance);
-        } catch {
-          inFlightUtterancesRef.current = Math.max(0, inFlightUtterancesRef.current - 1);
-          stopWatchdog();
-          scheduleResumeListening();
-          break;
-        }
+        speakChunk(nextChunk, true);
       }
     },
-    [scheduleResumeListening, startWatchdog, stopWatchdog, voiceRate]
+    [scheduleResumeListening, startWatchdog, stopWatchdog]
   );
 
   const enqueueSpeechText = useCallback(
     (text: string, sessionId: number) => {
-      if (!autoSpeak || sessionId !== speechSessionRef.current || !('speechSynthesis' in window)) {
+      if (
+        !autoSpeakRef.current ||
+        sessionId !== speechSessionRef.current ||
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window)
+      ) {
         return;
       }
       const chunks = splitIntoSpeakableChunks(text);
@@ -212,7 +299,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       ttsQueueRef.current.push(...chunks);
       pumpTtsQueue(sessionId);
     },
-    [autoSpeak, pumpTtsQueue]
+    [pumpTtsQueue]
   );
 
   const submitVoiceText = useCallback(
@@ -235,7 +322,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       setStatus('thinking');
 
       const flushReadyChunks = (partialRaw: string) => {
-        if (!autoSpeak || mySession !== speechSessionRef.current) return;
+        if (!autoSpeakRef.current || mySession !== speechSessionRef.current) return;
 
         if (partialRaw.length < streamedSpokenCursorRef.current) {
           streamedSpokenCursorRef.current = partialRaw.length;
@@ -255,16 +342,21 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         }
       };
 
-      const reply = await onSendVoicePrompt(clean, (partialText) => {
-        if (mySession !== speechSessionRef.current || !isOpenRef.current) return;
-        flushReadyChunks(partialText);
-      });
+      let reply = '';
+      try {
+        reply = await onSendVoicePromptRef.current(clean, (partialText) => {
+          if (mySession !== speechSessionRef.current || !isOpenRef.current) return;
+          flushReadyChunks(partialText);
+        });
+      } catch {
+        reply = '';
+      }
 
       if (mySession !== speechSessionRef.current || !isOpenRef.current) return;
 
       streamDoneRef.current = true;
 
-      if (autoSpeak && reply && 'speechSynthesis' in window) {
+      if (autoSpeakRef.current && reply && typeof window !== 'undefined' && 'speechSynthesis' in window) {
         const remaining = reply.slice(streamedSpokenCursorRef.current).trim();
         if (remaining) {
           streamedSpokenCursorRef.current = reply.length;
@@ -273,20 +365,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
           stopWatchdog();
           scheduleResumeListening();
         }
+      } else if (!reply) {
+        stopWatchdog();
+        setErrorHint('No response received. Listening again…');
+        scheduleResumeListening(1200);
       } else {
         stopWatchdog();
         scheduleResumeListening(300);
       }
     },
-    [
-      autoSpeak,
-      enqueueSpeechText,
-      onSendVoicePrompt,
-      scheduleResumeListening,
-      stopRecognition,
-      stopSpeechOutput,
-      stopWatchdog,
-    ]
+    [enqueueSpeechText, scheduleResumeListening, stopRecognition, stopSpeechOutput, stopWatchdog]
   );
 
   const getFullLiveTranscript = useCallback(() => {
@@ -329,7 +417,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         prev.onend = null;
         prev.onerror = null;
         prev.onstart = null;
-        prev.stop();
+        prev.abort?.();
       } catch {
         // ignore
       }
@@ -463,7 +551,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   startSessionFnRef.current = startRecognitionSession;
   beginListeningLoopFnRef.current = beginListeningLoop;
 
-  // Automatically start continuous hands-free listening the instant Voice Mode opens
+  // Depend ONLY on [isOpen] so parent state updates while streaming NEVER abort the active reply or TTS!
   useEffect(() => {
     if (!isOpen) {
       stopRecognition();
@@ -483,14 +571,15 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       cleanupVoices = () => synth.removeEventListener?.('voiceschanged', handleVoicesChanged);
     }
 
-    beginListeningLoop();
+    beginListeningLoopFnRef.current?.();
 
     return () => {
       cleanupVoices?.();
       stopRecognition();
       stopSpeechOutput();
     };
-  }, [isOpen, beginListeningLoop, stopRecognition, stopSpeechOutput]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -498,21 +587,19 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       if (e.key === 'Escape') {
         stopSpeechOutput();
         stopRecognition();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, onClose, stopRecognition, stopSpeechOutput]);
+  }, [isOpen, stopRecognition, stopSpeechOutput]);
 
   if (!isOpen) return null;
 
   const handleOrbTap = () => {
     if (status === 'speaking' || status === 'error') {
-      // Tap the orb to interrupt the AI and immediately resume listening
       beginListeningLoop();
     } else if (status === 'listening' && getFullLiveTranscript()) {
-      // Optional quick tap to send immediately without waiting for silence
       finalizeAndSubmitListening();
     }
   };
@@ -593,7 +680,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         onClick={() => {
           stopSpeechOutput();
           stopRecognition();
-          onClose();
+          onCloseRef.current();
         }}
         aria-label="Close voice mode"
         className="w-14 h-14 rounded-full bg-surface-container-high border border-outline-variant text-on-surface hover:bg-error-container hover:text-error hover:border-error/40 transition-colors flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"

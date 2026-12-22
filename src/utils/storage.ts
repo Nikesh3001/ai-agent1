@@ -7,13 +7,7 @@ import {
   ProjectItem,
   UserSettings,
 } from '../types';
-import {
-  DEFAULT_SETTINGS,
-  INITIAL_CONVERSATIONS,
-  INITIAL_LIBRARY,
-  INITIAL_MEMORIES,
-  INITIAL_PROJECTS,
-} from '../data/seedData';
+import { DEFAULT_SETTINGS, LEGACY_SEED_IDS } from '../data/seedData';
 
 const BASE_STORAGE_KEYS = {
   conversations: 'nexus_ai_conversations_v2',
@@ -63,11 +57,12 @@ function safeWrite<T>(key: string, value: T): void {
 export function loadConversations(): Conversation[] {
   try {
     const raw = localStorage.getItem(getScopedKey('conversations'));
-    if (raw === null) return activeScope ? [] : INITIAL_CONVERSATIONS;
+    if (raw === null) return [];
     const data = JSON.parse(raw) as Conversation[];
-    return Array.isArray(data) ? data : activeScope ? [] : INITIAL_CONVERSATIONS;
+    if (!Array.isArray(data)) return [];
+    return data.filter((c) => c && typeof c.id === 'string' && !LEGACY_SEED_IDS.conversations.has(c.id));
   } catch {
-    return activeScope ? [] : INITIAL_CONVERSATIONS;
+    return [];
   }
 }
 
@@ -89,7 +84,9 @@ export function saveConversations(conversations: Conversation[]): void {
 }
 
 export function loadProjects(): ProjectItem[] {
-  return safeRead<ProjectItem[]>(getScopedKey('projects'), activeScope ? [] : INITIAL_PROJECTS);
+  const data = safeRead<ProjectItem[]>(getScopedKey('projects'), []);
+  if (!Array.isArray(data)) return [];
+  return data.filter((p) => p && typeof p.id === 'string' && !LEGACY_SEED_IDS.projects.has(p.id));
 }
 
 export function saveProjects(projects: ProjectItem[]): void {
@@ -97,7 +94,9 @@ export function saveProjects(projects: ProjectItem[]): void {
 }
 
 export function loadLibrary(): LibraryItem[] {
-  return safeRead<LibraryItem[]>(getScopedKey('library'), activeScope ? [] : INITIAL_LIBRARY);
+  const data = safeRead<LibraryItem[]>(getScopedKey('library'), []);
+  if (!Array.isArray(data)) return [];
+  return data.filter((item) => item && typeof item.id === 'string' && !LEGACY_SEED_IDS.library.has(item.id));
 }
 
 export function saveLibrary(items: LibraryItem[]): void {
@@ -105,7 +104,9 @@ export function saveLibrary(items: LibraryItem[]): void {
 }
 
 export function loadMemories(): MemoryItem[] {
-  return safeRead<MemoryItem[]>(getScopedKey('memories'), activeScope ? [] : INITIAL_MEMORIES);
+  const data = safeRead<MemoryItem[]>(getScopedKey('memories'), []);
+  if (!Array.isArray(data)) return [];
+  return data.filter((m) => m && typeof m.id === 'string' && !LEGACY_SEED_IDS.memories.has(m.id));
 }
 
 export function saveMemories(items: MemoryItem[]): void {
@@ -113,7 +114,8 @@ export function saveMemories(items: MemoryItem[]): void {
 }
 
 export function loadAgentRuns(): AgentRun[] {
-  return safeRead<AgentRun[]>(getScopedKey('agentRuns'), []);
+  const data = safeRead<AgentRun[]>(getScopedKey('agentRuns'), []);
+  return Array.isArray(data) ? data : [];
 }
 
 export function saveAgentRuns(runs: AgentRun[]): void {
@@ -121,7 +123,8 @@ export function saveAgentRuns(runs: AgentRun[]): void {
 }
 
 export function loadFeedback(): FeedbackEntry[] {
-  return safeRead<FeedbackEntry[]>(getScopedKey('feedback'), []);
+  const data = safeRead<FeedbackEntry[]>(getScopedKey('feedback'), []);
+  return Array.isArray(data) ? data : [];
 }
 
 export function saveFeedback(entries: FeedbackEntry[]): void {
@@ -129,7 +132,11 @@ export function saveFeedback(entries: FeedbackEntry[]): void {
 }
 
 export function loadSettings(): UserSettings {
-  return { ...DEFAULT_SETTINGS, ...safeRead<Partial<UserSettings>>(getScopedKey('settings'), {}) };
+  const stored = safeRead<Partial<UserSettings>>(getScopedKey('settings'), {});
+  const merged = { ...DEFAULT_SETTINGS, ...stored };
+  if (merged.userName === 'Elena Lin') merged.userName = '';
+  if (merged.userEmail === 'elena.lin@nexus-workspace.io') merged.userEmail = '';
+  return merged;
 }
 
 export function saveSettings(settings: UserSettings): void {

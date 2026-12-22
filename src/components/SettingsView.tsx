@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { User } from 'firebase/auth';
 import { MODEL_MODES } from '../data/seedData';
-import { UserSettings } from '../types';
+import { TokenUsageSnapshot, UserSettings } from '../types';
+import { loadAdminUserDirectory, UserDirectoryItem } from '../utils/firestoreSync';
 
 type SettingsSectionId =
   | 'general'
@@ -10,12 +12,13 @@ type SettingsSectionId =
   | 'memory'
   | 'voice'
   | 'privacy'
-  | 'api'
   | 'usage'
-  | 'security';
+  | 'admin_users';
 
 interface SettingsViewProps {
   settings: UserSettings;
+  firebaseUser?: User | null;
+  isAdmin?: boolean;
   stats: {
     conversations: number;
     messages: number;
@@ -27,7 +30,11 @@ interface SettingsViewProps {
   onOpenMemoryPage: () => void;
   onExportWorkspace: () => void;
   onClearChats: () => void;
-  onResetWorkspace: () => void;
+  initialTab?: SettingsSectionId;
+  tokenUsage?: TokenUsageSnapshot | null;
+  tokenUsageLoading?: boolean;
+  tokenUsageError?: string | null;
+  onRefreshTokenUsage?: () => void;
 }
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string; icon: string }> = [
@@ -38,50 +45,55 @@ const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string; icon: str
   { id: 'memory', label: 'Memory', icon: 'memory' },
   { id: 'voice', label: 'Voice', icon: 'graphic_eq' },
   { id: 'privacy', label: 'Data & Privacy', icon: 'database' },
-  { id: 'api', label: 'API Configuration', icon: 'hub' },
   { id: 'usage', label: 'Usage', icon: 'analytics' },
-  { id: 'security', label: 'Security', icon: 'shield' },
 ];
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  firebaseUser = null,
+  isAdmin = false,
   stats,
   onUpdateSettings,
   onOpenMemoryPage,
   onExportWorkspace,
   onClearChats,
-  onResetWorkspace,
+  initialTab = 'general',
+  tokenUsage = null,
+  tokenUsageLoading = false,
+  tokenUsageError = null,
+  onRefreshTokenUsage,
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsSectionId>('general');
+  const [activeTab, setActiveTab] = useState<SettingsSectionId>(initialTab);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
-  const [healthStatus, setHealthStatus] = useState<{
-    checked: boolean;
-    ok: boolean;
-    configured: boolean;
-    model?: string;
-    authPolicy?: string;
-    securityPipeline?: string;
-  }>({ checked: false, ok: false, configured: false });
+  const [adminUsers, setAdminUsers] = useState<UserDirectoryItem[]>([]);
+  const [adminUsersLoading, setAdminUsersLoading] = useState(false);
+  const [adminUsersError, setAdminUsersError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (activeTab !== 'api') return;
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((data) =>
-        setHealthStatus({
-          checked: true,
-          ok: Boolean(data.ok),
-          configured: Boolean(data.configured),
-          model: data.model,
-          authPolicy: data.authPolicy,
-          securityPipeline: data.securityPipeline,
-        })
-      )
-      .catch(() =>
-        setHealthStatus({ checked: true, ok: false, configured: false })
-      );
-  }, [activeTab]);
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'admin_users' || !isAdmin || !firebaseUser) return;
+    let cancelled = false;
+    setAdminUsersLoading(true);
+    setAdminUsersError(null);
+    loadAdminUserDirectory(firebaseUser)
+      .then((rows) => {
+        if (!cancelled) setAdminUsers(rows);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAdminUsersError('Unable to load registered users. Make sure your admin email is verified and rules are deployed.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAdminUsersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, isAdmin, firebaseUser]);
 
   const ToggleRow: React.FC<{
     title: string;
@@ -129,7 +141,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           aria-label="Settings sections"
           className="md:col-span-4 lg:col-span-3 flex md:flex-col gap-1 overflow-x-auto pb-2 md:pb-0"
         >
-          {SETTINGS_SECTIONS.map((sec) => {
+          {[
+            ...SETTINGS_SECTIONS,
+            ...(isAdmin
+              ? [{ id: 'admin_users' as SettingsSectionId, label: 'Users (Admin)', icon: 'group' }]
+              : []),
+          ].map((sec) => {
             const active = activeTab === sec.id;
             return (
               <button
@@ -457,132 +474,402 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'api' && (
-            <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
-              <h2 className="font-title text-base font-semibold text-on-surface">
-                API Configuration &amp; Runtime
-              </h2>
-              <p className="text-sm text-on-surface-variant">
-                Server-side Gemini SDK endpoints are managed securely through environment secrets in the platform settings panel.
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant">
-                  <div className="text-xs text-on-surface-variant">Inference Proxy</div>
-                  <div className="font-mono text-sm text-on-surface mt-1">/api/chat</div>
-                  <div className="text-xs text-secondary mt-1">
-                    {healthStatus.checked
-                      ? healthStatus.ok
-                        ? 'Server reachable'
-                        : 'Server unreachable'
-                      : 'Checking…'}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant">
-                  <div className="text-xs text-on-surface-variant">Active Backend Model</div>
-                  <div className="font-mono text-sm text-on-surface mt-1">
-                    {healthStatus.model || 'gemini-4-hydrogen'}
-                  </div>
-                  <div className="text-xs text-on-surface-variant mt-1">
-                    {healthStatus.checked
-                      ? healthStatus.configured
-                        ? 'API credentials active'
-                        : 'Credentials managed via Settings > Secrets'
-                      : 'Checking…'}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant">
-                  <div className="text-xs text-on-surface-variant">Auth Enforcement Policy</div>
-                  <div className="font-mono text-sm text-on-surface mt-1">
-                    {healthStatus.authPolicy || 'checking'}
-                  </div>
-                  <div className="text-xs text-on-surface-variant mt-1">
-                    {healthStatus.authPolicy === 'required'
-                      ? 'Firebase ID token required on /api routes'
-                      : 'Optional preview mode (set REQUIRE_AUTH=true for prod)'}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant">
-                  <div className="text-xs text-on-surface-variant">Security Pipeline</div>
-                  <div className="font-mono text-sm text-on-surface mt-1">
-                    {healthStatus.securityPipeline || 'checking'}
-                  </div>
-                  <div className="text-xs text-on-surface-variant mt-1">
-                    Prompt isolation, redaction, SSRF gate &amp; output validation
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
-
           {activeTab === 'usage' && (
-            <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
-              <h2 className="font-title text-base font-semibold text-on-surface">
-                Workspace Activity
-              </h2>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {[
-                  { label: 'Conversations', value: stats.conversations },
-                  { label: 'Total Messages', value: stats.messages },
-                  { label: 'Saved Memories', value: stats.memories },
-                  { label: 'Projects', value: stats.projects },
-                  { label: 'Workspace Artifacts', value: stats.artifacts },
-                ].map((metric) => (
-                  <div
-                    key={metric.label}
-                    className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant"
-                  >
-                    <div className="text-xs text-on-surface-variant">{metric.label}</div>
-                    <div className="font-mono text-2xl font-semibold text-on-surface tabular-nums mt-1">
-                      {metric.value}
-                    </div>
+            <div className="flex flex-col gap-4">
+              <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-title text-base font-semibold text-on-surface">
+                      Token Allowance &amp; Usage
+                    </h2>
+                    <p className="text-xs text-on-surface-variant mt-0.5">
+                      Server-tracked AI token consumption linked strictly to your account.
+                    </p>
                   </div>
-                ))}
-              </div>
-            </section>
+                  {onRefreshTokenUsage && (
+                    <button
+                      type="button"
+                      onClick={onRefreshTokenUsage}
+                      disabled={tokenUsageLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-surface-container-low border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-60 transition-colors"
+                    >
+                      <span
+                        className={`material-symbols-outlined text-sm ${tokenUsageLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      >
+                        {tokenUsageLoading ? 'progress_activity' : 'refresh'}
+                      </span>
+                      <span>{tokenUsageLoading ? 'Refreshing…' : 'Refresh'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {tokenUsageError && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-lg bg-error-container/40 border border-error/40 text-xs text-on-error-container"
+                  >
+                    {tokenUsageError}
+                  </div>
+                )}
+
+                {!tokenUsage ? (
+                  <p className="text-xs text-on-surface-variant py-2">
+                    {tokenUsageLoading
+                      ? 'Loading your token usage account…'
+                      : 'Sign in with your account to view your server-verified token balance.'}
+                  </p>
+                ) : (
+                  <>
+                    {(tokenUsage.limitReached || tokenUsage.warningActive) && (
+                      <div
+                        role="status"
+                        className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                          tokenUsage.limitReached
+                            ? 'bg-error-container/40 border-error/40 text-on-error-container'
+                            : 'bg-warning-container/30 border-warning/40 text-on-surface'
+                        }`}
+                      >
+                        <span
+                          className={`material-symbols-outlined text-base shrink-0 mt-0.5 ${
+                            tokenUsage.limitReached ? 'text-error' : 'text-warning'
+                          }`}
+                          aria-hidden="true"
+                        >
+                          {tokenUsage.limitReached ? 'block' : 'warning'}
+                        </span>
+                        <span>
+                          {tokenUsage.limitReached
+                            ? `You have reached your ${tokenUsage.limitScope === 'daily' ? 'daily limit' : 'monthly allowance'}. Requests resume automatically after the next reset date.`
+                            : `Approaching your ${tokenUsage.warningScope === 'daily' ? 'daily limit' : 'monthly allowance'} (${tokenUsage.warningScope === 'daily' ? tokenUsage.dailyUsagePct : tokenUsage.monthlyUsagePct}% used).`}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Primary Allowance Summary */}
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                      {[
+                        {
+                          label: 'Total Allowance',
+                          value: `${tokenUsage.monthlyAllowance.toLocaleString()}`,
+                          sub: 'tokens / month',
+                        },
+                        {
+                          label: 'Used',
+                          value: `${tokenUsage.usedMonthly.toLocaleString()}`,
+                          sub: `${tokenUsage.monthlyUsagePct}% of monthly`,
+                        },
+                        {
+                          label: 'Remaining',
+                          value: `${tokenUsage.remainingMonthly.toLocaleString()}`,
+                          sub:
+                            tokenUsage.reservedTokens > 0
+                              ? `${tokenUsage.reservedTokens.toLocaleString()} reserved`
+                              : 'tokens available',
+                        },
+                        {
+                          label: 'Next Reset',
+                          value: new Date(tokenUsage.nextMonthlyResetAt).toLocaleDateString(undefined, {
+                            month: 'short',
+                            day: 'numeric',
+                          }),
+                          sub: new Date(tokenUsage.nextMonthlyResetAt).toLocaleTimeString(undefined, {
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          }),
+                        },
+                      ].map((card) => (
+                        <div
+                          key={card.label}
+                          className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant"
+                        >
+                          <div className="text-xs text-on-surface-variant">{card.label}</div>
+                          <div className="font-mono text-xl font-semibold text-on-surface tabular-nums mt-1">
+                            {card.value}
+                          </div>
+                          <div className="text-[11px] text-on-surface-variant mt-0.5 tabular-nums">
+                            {card.sub}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Daily & Monthly Meters */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-on-surface">Monthly Usage</span>
+                          <span className="font-mono text-on-surface-variant tabular-nums">
+                            {tokenUsage.monthlyUsagePct}%
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-surface-container-highest overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              tokenUsage.limitScope === 'monthly'
+                                ? 'bg-error'
+                                : tokenUsage.monthlyUsagePct >= tokenUsage.warningThresholdPct
+                                ? 'bg-warning'
+                                : 'bg-primary'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, tokenUsage.monthlyUsagePct))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-on-surface-variant tabular-nums">
+                          <span>
+                            {tokenUsage.usedMonthly.toLocaleString()} / {tokenUsage.monthlyAllowance.toLocaleString()} tokens
+                          </span>
+                          <span>
+                            Resets {new Date(tokenUsage.nextMonthlyResetAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant flex flex-col gap-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-on-surface">Daily Usage</span>
+                          <span className="font-mono text-on-surface-variant tabular-nums">
+                            {tokenUsage.dailyUsagePct}%
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-surface-container-highest overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              tokenUsage.limitScope === 'daily'
+                                ? 'bg-error'
+                                : tokenUsage.dailyUsagePct >= tokenUsage.warningThresholdPct
+                                ? 'bg-warning'
+                                : 'bg-secondary'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, tokenUsage.dailyUsagePct))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-on-surface-variant tabular-nums">
+                          <span>
+                            {tokenUsage.usedDaily.toLocaleString()} / {tokenUsage.dailyLimit.toLocaleString()} tokens
+                          </span>
+                          <span>
+                            Resets {new Date(tokenUsage.nextDailyResetAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Input / Output Lifetime Breakdown */}
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-on-surface-variant border-t border-outline-variant/60 pt-3">
+                      <span>
+                        Input: <strong className="font-mono text-on-surface tabular-nums">{tokenUsage.totalInputTokens.toLocaleString()}</strong>
+                      </span>
+                      <span>
+                        Output: <strong className="font-mono text-on-surface tabular-nums">{tokenUsage.totalOutputTokens.toLocaleString()}</strong>
+                      </span>
+                      {tokenUsage.totalThoughtTokens > 0 && (
+                        <span>
+                          Reasoning: <strong className="font-mono text-on-surface tabular-nums">{tokenUsage.totalThoughtTokens.toLocaleString()}</strong>
+                        </span>
+                      )}
+                      <span>
+                        Requests today: <strong className="font-mono text-on-surface tabular-nums">{tokenUsage.dailyRequestCount}</strong>
+                      </span>
+                      <span>
+                        Requests this month: <strong className="font-mono text-on-surface tabular-nums">{tokenUsage.monthlyRequestCount}</strong>
+                      </span>
+                    </div>
+
+                    {/* Recent Token Transactions */}
+                    <div className="flex flex-col gap-2 pt-1">
+                      <h3 className="font-label text-xs font-medium text-on-surface-variant uppercase tracking-wider">
+                        Recent Usage History
+                      </h3>
+                      {tokenUsage.recentTransactions.length === 0 ? (
+                        <p className="text-xs text-on-surface-variant py-2">
+                          No token transactions recorded yet. Usage appears automatically after your next AI request.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto rounded-lg border border-outline-variant/70">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-surface-container-low text-on-surface-variant border-b border-outline-variant/70">
+                              <tr>
+                                <th className="px-3 py-2 font-medium">Time</th>
+                                <th className="px-3 py-2 font-medium">Model</th>
+                                <th className="px-3 py-2 font-medium text-right">In</th>
+                                <th className="px-3 py-2 font-medium text-right">Out</th>
+                                <th className="px-3 py-2 font-medium text-right">Total</th>
+                                <th className="px-3 py-2 font-medium">Source</th>
+                                <th className="px-3 py-2 font-medium">Status</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-outline-variant/50">
+                              {tokenUsage.recentTransactions.slice(0, 15).map((tx) => (
+                                <tr key={tx.id} className="bg-surface-container hover:bg-surface-container-high/40">
+                                  <td className="px-3 py-2 text-on-surface-variant whitespace-nowrap tabular-nums">
+                                    {new Date(tx.timestamp).toLocaleTimeString(undefined, {
+                                      hour: 'numeric',
+                                      minute: '2-digit',
+                                    })}
+                                  </td>
+                                  <td className="px-3 py-2 font-mono text-[11px] text-on-surface whitespace-nowrap">
+                                    {tx.model}
+                                  </td>
+                                  <td className="px-3 py-2 font-mono text-right text-on-surface-variant tabular-nums">
+                                    {tx.inputTokens.toLocaleString()}
+                                  </td>
+                                  <td className="px-3 py-2 font-mono text-right text-on-surface-variant tabular-nums">
+                                    {tx.outputTokens.toLocaleString()}
+                                  </td>
+                                  <td className="px-3 py-2 font-mono text-right font-medium text-on-surface tabular-nums">
+                                    {tx.totalTokens.toLocaleString()}
+                                  </td>
+                                  <td className="px-3 py-2 whitespace-nowrap">
+                                    <span
+                                      className={`text-[11px] ${
+                                        tx.source === 'provider' ? 'text-success' : 'text-warning'
+                                      }`}
+                                    >
+                                      {tx.source === 'provider' ? 'Provider' : 'Estimated'}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-2 whitespace-nowrap capitalize">
+                                    <span
+                                      className={`text-[11px] ${
+                                        tx.status === 'completed'
+                                          ? 'text-on-surface-variant'
+                                          : tx.status === 'failed'
+                                          ? 'text-error'
+                                          : 'text-warning'
+                                      }`}
+                                    >
+                                      {tx.status}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </section>
+
+              <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
+                <h2 className="font-title text-base font-semibold text-on-surface">
+                  Workspace Activity
+                </h2>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {[
+                    { label: 'Conversations', value: stats.conversations },
+                    { label: 'Total Messages', value: stats.messages },
+                    { label: 'Saved Memories', value: stats.memories },
+                    { label: 'Projects', value: stats.projects },
+                    { label: 'Workspace Artifacts', value: stats.artifacts },
+                  ].map((metric) => (
+                    <div
+                      key={metric.label}
+                      className="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant"
+                    >
+                      <div className="text-xs text-on-surface-variant">{metric.label}</div>
+                      <div className="font-mono text-2xl font-semibold text-on-surface tabular-nums mt-1">
+                        {metric.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
           )}
 
-          {activeTab === 'security' && (
+          {activeTab === 'admin_users' && isAdmin && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-title text-base font-semibold text-on-surface">Security &amp; Safety</h2>
+                <div>
+                  <h2 className="font-title text-base font-semibold text-on-surface">
+                    Registered Users (Admin Only)
+                  </h2>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    Account metadata saved in Firebase Firestore. Passwords are never stored here — Firebase Authentication hashes and protects them separately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={adminUsersLoading || !firebaseUser}
+                  onClick={() => {
+                    if (!firebaseUser) return;
+                    setAdminUsersLoading(true);
+                    setAdminUsersError(null);
+                    loadAdminUserDirectory(firebaseUser)
+                      .then(setAdminUsers)
+                      .catch(() => setAdminUsersError('Unable to refresh user directory.'))
+                      .finally(() => setAdminUsersLoading(false));
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-surface-container-low border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-60"
+                >
+                  {adminUsersLoading ? 'Refreshing…' : 'Refresh'}
+                </button>
               </div>
-              <p className="text-sm text-on-surface-variant leading-relaxed">
-                All Gemini API requests execute exclusively on the server backend with layered prompt-injection detection, secret/PII redaction, SSRF URL gating, strict tool and binary MIME allowlists, nonce-tagged XML data isolation, output sanitization, and sliding-window rate limits. External citations and SVGs are strictly sanitized, PDF previews never execute inline scripts, and JavaScript snippets run inside an opaque-origin sandboxed iframe.
-              </p>
-              <div>
-                {confirmReset ? (
-                  <div className="inline-flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-md bg-error-container/40 border border-error/40">
-                    <span className="text-xs text-on-error-container">
-                      Restore starter workspace and erase local changes?
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmReset(false);
-                        onResetWorkspace();
-                      }}
-                      className="px-3 py-1 rounded bg-error text-on-error text-xs font-medium hover:opacity-90"
-                    >
-                      Confirm Reset
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReset(false)}
-                      className="px-2 py-1 text-xs text-on-surface-variant hover:text-on-surface"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmReset(true)}
-                    className="px-4 py-2 rounded-md bg-error-container/50 border border-error/40 text-xs font-medium text-error hover:bg-error-container transition-colors"
-                  >
-                    Reset All Local Workspace Data
-                  </button>
-                )}
-              </div>
+
+              {adminUsersError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-error-container/40 border border-error/40 text-xs text-on-error-container"
+                >
+                  {adminUsersError}
+                </div>
+              )}
+
+              {adminUsersLoading && adminUsers.length === 0 ? (
+                <p className="text-xs text-on-surface-variant py-4">Loading registered accounts…</p>
+              ) : adminUsers.length === 0 ? (
+                <p className="text-xs text-on-surface-variant py-4">
+                  No user records yet. Accounts appear here as users sign up or sign in.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-outline-variant/70">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-surface-container-low text-on-surface-variant border-b border-outline-variant/70">
+                      <tr>
+                        <th className="px-3 py-2.5 font-medium">Name</th>
+                        <th className="px-3 py-2.5 font-medium">Email</th>
+                        <th className="px-3 py-2.5 font-medium">Provider</th>
+                        <th className="px-3 py-2.5 font-medium">Verified</th>
+                        <th className="px-3 py-2.5 font-medium">Last Active</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline-variant/50">
+                      {adminUsers.map((u) => (
+                        <tr key={u.uid} className="bg-surface-container hover:bg-surface-container-high/50">
+                          <td className="px-3 py-2.5 text-on-surface font-medium whitespace-nowrap">
+                            {u.displayName}
+                          </td>
+                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap">
+                            {u.email}
+                          </td>
+                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap">
+                            {u.provider === 'google.com'
+                              ? 'Google'
+                              : u.provider === 'github.com'
+                              ? 'GitHub'
+                              : u.provider === 'password'
+                              ? 'Email / Password'
+                              : 'Unknown'}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <span className={u.emailVerified ? 'text-success' : 'text-warning'}>
+                              {u.emailVerified ? 'Yes' : 'Pending'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap tabular-nums">
+                            {u.lastLoginAtMs
+                              ? new Date(u.lastLoginAtMs).toLocaleString()
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
           )}
         </div>

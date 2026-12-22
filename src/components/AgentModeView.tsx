@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { AgentRun, AgentStep } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import { AgentRun, AgentStep, TokenUsageSnapshot } from '../types';
 import { toSafeHttpUrl } from '../utils/security';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -10,6 +10,7 @@ interface AgentModeViewProps {
   onSendToChat: (title: string, content: string) => void;
   onSaveToWorkspace: (title: string, content: string) => void;
   getAuthHeaders?: () => Promise<Record<string, string>>;
+  onUsageUpdate?: (usage: TokenUsageSnapshot) => void;
 }
 
 const EXAMPLE_GOALS = [
@@ -25,6 +26,7 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
   onSendToChat,
   onSaveToWorkspace,
   getAuthHeaders,
+  onUsageUpdate,
 }) => {
   const [goalInput, setGoalInput] = useState(initialGoal);
   const [activeRun, setActiveRun] = useState<AgentRun | null>(runs[0] ?? null);
@@ -33,7 +35,23 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
   const pausedRef = useRef(false);
   const stoppedRef = useRef(false);
   const runEpochRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const goalInputRef = useRef<HTMLTextAreaElement>(null);
+
+  const abortActiveRequest = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      runEpochRef.current += 1;
+      stoppedRef.current = true;
+      abortActiveRequest();
+    };
+  }, []);
 
   const updateRunState = (updater: (curr: AgentRun) => AgentRun) => {
     setActiveRun((prev) => {
@@ -98,10 +116,15 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
         .map((s) => ({ title: s.title, output: s.output || '' }));
 
       try {
+        abortActiveRequest();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
         const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
+        if (epoch !== runEpochRef.current || stoppedRef.current || pausedRef.current) return;
         const res = await fetch('/api/agent/step', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
+          signal: controller.signal,
           body: JSON.stringify({
             goal: workingRun.goal,
             step: { title: step.title, description: step.description, tool: step.tool },
@@ -109,7 +132,11 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
           }),
         });
         const data = await res.json();
-        if (epoch !== runEpochRef.current) return;
+        if (data?.usage && onUsageUpdate) {
+          onUsageUpdate(data.usage as TokenUsageSnapshot);
+        }
+        if (abortControllerRef.current === controller) abortControllerRef.current = null;
+        if (epoch !== runEpochRef.current || stoppedRef.current || pausedRef.current) return;
         if (!res.ok) {
           throw new Error(data.error || 'Step execution failed.');
         }
@@ -129,6 +156,9 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
         setActiveRun(workingRun);
         onSaveRun(workingRun);
       } catch (err: any) {
+        if (err?.name === 'AbortError' || epoch !== runEpochRef.current || stoppedRef.current || pausedRef.current) {
+          return;
+        }
         const failedSteps = workingRun.steps.map((s, idx) =>
           idx === i ? { ...s, status: 'failed' as const, output: err?.message || 'Execution error' } : s
         );
@@ -175,13 +205,22 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
     setActiveRun(newRun);
 
     try {
+      abortActiveRequest();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
+      if (epoch !== runEpochRef.current) return;
       const res = await fetch('/api/agent/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
+        signal: controller.signal,
         body: JSON.stringify({ goal }),
       });
       const data = await res.json();
+      if (data?.usage && onUsageUpdate) {
+        onUsageUpdate(data.usage as TokenUsageSnapshot);
+      }
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
       if (epoch !== runEpochRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Failed to plan task.');
 
@@ -204,7 +243,7 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
 
       await executeFromIndex(plannedRun, 0);
     } catch (err: any) {
-      if (epoch !== runEpochRef.current) return;
+      if (err?.name === 'AbortError' || epoch !== runEpochRef.current) return;
       setErrorMsg(err?.message || 'Unable to create agent execution plan.');
       setActiveRun({ ...newRun, status: 'stopped' });
     }
@@ -237,12 +276,15 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
   };
 
   const handlePause = () => {
+    runEpochRef.current += 1;
     pausedRef.current = true;
+    abortActiveRequest();
     updateRunState((r) => ({ ...r, status: 'paused' }));
   };
 
   const handleResume = async () => {
     if (!activeRun) return;
+    runEpochRef.current += 1;
     pausedRef.current = false;
     stoppedRef.current = false;
     const nextIdx = activeRun.steps.findIndex((s) => s.status === 'pending');
@@ -254,6 +296,7 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
 
   const handleRetryStep = async (stepIndex: number) => {
     if (!activeRun) return;
+    runEpochRef.current += 1;
     setErrorMsg(null);
     pausedRef.current = false;
     stoppedRef.current = false;
@@ -270,6 +313,7 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
     runEpochRef.current += 1;
     stoppedRef.current = true;
     pausedRef.current = false;
+    abortActiveRequest();
     setErrorMsg(null);
     setActiveRun(null);
     setGoalInput('');
@@ -277,7 +321,9 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
   };
 
   const handleStop = () => {
+    runEpochRef.current += 1;
     stoppedRef.current = true;
+    abortActiveRequest();
     updateRunState((r) => ({ ...r, status: 'stopped' }));
   };
 

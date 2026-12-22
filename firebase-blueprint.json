@@ -13,6 +13,24 @@
       },
       "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
     },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Admin-readable user account metadata recorded on sign-up and sign-in. Never stores passwords or authentication tokens.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "provider": {
+          "type": "string",
+          "enum": ["google.com", "github.com", "password", "unknown"]
+        },
+        "emailVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "provider", "emailVerified", "createdAt", "lastLoginAt"]
+    },
     "MemoryRecord": {
       "title": "MemoryRecord",
       "description": "Persistent user memory entry with category, priority, and embedding metadata.",
@@ -90,6 +108,43 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "conversationId", "messageId", "rating", "createdAt"]
+    },
+    "UserUsageRecord": {
+      "title": "UserUsageRecord",
+      "description": "Server-managed token allowance and consumption summary. Strictly read-only to the owning authenticated user; clients cannot modify balances.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "monthlyAllowance": { "type": "integer" },
+        "dailyLimit": { "type": "integer" },
+        "usedMonthly": { "type": "integer" },
+        "usedDaily": { "type": "integer" },
+        "totalInputTokens": { "type": "integer" },
+        "totalOutputTokens": { "type": "integer" },
+        "nextDailyResetAt": { "type": "string", "format": "date-time" },
+        "nextMonthlyResetAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "monthlyAllowance", "dailyLimit", "usedMonthly", "usedDaily", "updatedAt"]
+    },
+    "UsageEventRecord": {
+      "title": "UsageEventRecord",
+      "description": "Immutable server-recorded AI token transaction entry. Strictly read-only to the owning user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "model": { "type": "string", "maxLength": 80 },
+        "provider": { "type": "string", "maxLength": 60 },
+        "source": { "type": "string", "enum": ["provider", "estimated"] },
+        "status": { "type": "string", "enum": ["completed", "failed", "interrupted"] },
+        "inputTokens": { "type": "integer" },
+        "outputTokens": { "type": "integer" },
+        "totalTokens": { "type": "integer" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "requestId", "model", "source", "status", "inputTokens", "outputTokens", "totalTokens", "timestamp"]
     }
   },
   "firestore": {
@@ -116,6 +171,18 @@
     "/users/{userId}/feedback/{feedbackId}": {
       "schema": { "$ref": "#/entities/FeedbackRecord" },
       "description": "User feedback signals for response quality improvement."
+    },
+    "/users/{userId}/usage/{usageId}": {
+      "schema": { "$ref": "#/entities/UserUsageRecord" },
+      "description": "Owner-readable, server-only-writable user token balance summary."
+    },
+    "/users/{userId}/usage_events/{eventId}": {
+      "schema": { "$ref": "#/entities/UsageEventRecord" },
+      "description": "Owner-readable, server-only-writable immutable token usage transaction records."
+    },
+    "/user_directory/{userId}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Write-own, admin-read-only directory of registered user accounts (no passwords or secrets)."
     }
   }
 }

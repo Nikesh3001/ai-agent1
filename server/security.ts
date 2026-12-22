@@ -71,6 +71,7 @@ export async function verifyFirebaseIdToken(token: string): Promise<{
   uid: string;
   emailVerified: boolean;
 } | null> {
+  if (!projectId) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
 
@@ -86,6 +87,13 @@ export async function verifyFirebaseIdToken(token: string): Promise<{
   if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 128) return null;
   if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) return null;
+  if (payload.exp - payload.iat > 7200) return null;
+  if (
+    payload.auth_time !== undefined &&
+    (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 60)
+  ) {
+    return null;
+  }
 
   try {
     const certs = await getGoogleCerts();
@@ -186,3 +194,13 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = '
     );
   });
 }
+
+export function scrubLogMessage(raw: string): string {
+  return raw
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED]')
+    .slice(0, 200);
+}
+

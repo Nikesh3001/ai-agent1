@@ -12,7 +12,7 @@ function getTimeGreeting(): string {
 }
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ userName }) => {
-  const firstName = userName.trim().split(/\s+/)[0] || 'Elena';
+  const firstName = userName.trim().split(/\s+/)[0] || '';
   const greeting = getTimeGreeting();
 
   return (
@@ -27,7 +27,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ userName }) => {
           </span>
         </div>
         <h1 className="font-headline text-[28px] leading-[34px] md:text-[40px] md:leading-[48px] tracking-[-0.75px] font-semibold text-on-surface text-balance">
-          {greeting}, {firstName}
+          {firstName ? `${greeting}, ${firstName}` : greeting}
         </h1>
         <p className="font-body text-[16px] leading-[26px] text-on-surface-variant max-w-prose text-pretty">
           Ask a question, launch a multi-step agent task, or attach files to analyze.

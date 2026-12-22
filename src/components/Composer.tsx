@@ -1,6 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AI_TOOLS, MODEL_MODES } from '../data/seedData';
 import { AttachmentItem, ModelMode, ToolId } from '../types';
+import { mergeTranscriptSegments } from '../utils/voicePipeline';
+import { buildDictationValue, mapSpeechErrorToMessage } from '../utils/voiceTyping';
+import {
+  formatRecordingDuration,
+  getAudioFileExtension,
+  mapMediaErrorToMessage,
+  normalizeAudioMimeBase,
+  selectSupportedAudioMimeType,
+} from '../utils/audioRecorder';
 
 interface ComposerProps {
   value: string;
@@ -14,6 +23,7 @@ interface ComposerProps {
   onSelectTool: (tool: ToolId | null) => void;
   onSelectModel: (mode: ModelMode) => void;
   onAddAttachments: (files: FileList) => void;
+  onAttachRecordedAudio?: (file: File) => void;
   onRemoveAttachment: (id: string) => void;
   onDismissAttachmentError?: () => void;
   onPreviewAttachment: (att: AttachmentItem) => void;
@@ -35,6 +45,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onSelectTool,
   onSelectModel,
   onAddAttachments,
+  onAttachRecordedAudio,
   onRemoveAttachment,
   onDismissAttachmentError,
   onPreviewAttachment,
@@ -45,12 +56,96 @@ export const Composer: React.FC<ComposerProps> = ({
 }) => {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
-  const [isDictating, setIsDictating] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+
+  // Voice Typing (Speech-to-Text) state — strictly separate from Voice Mode & Audio Recording
+  const [isDictating, setIsDictating] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+  const [dictationInterim, setDictationInterim] = useState('');
+
+  // Audio Recording (MediaRecorder) state — strictly separate from Voice Typing & Voice Mode
+  type RecordingState = 'idle' | 'requesting' | 'recording' | 'paused' | 'recorded';
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [canPauseRecording, setCanPauseRecording] = useState(false);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
+  const [recordedClip, setRecordedClip] = useState<{
+    blob: Blob;
+    url: string;
+    mimeType: string;
+    durationSec: number;
+  } | null>(null);
+
   const popoverRootRef = useRef<HTMLDivElement>(null);
   const docFileInputRef = useRef<HTMLInputElement>(null);
   const imgFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Voice typing refs (avoid stale closures & overlapping instances)
   const recognitionRef = useRef<any>(null);
+  const isDictationActiveRef = useRef(false);
+  const dictationBaseTextRef = useRef('');
+  const dictationCommittedRef = useRef('');
+  const latestValueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  latestValueRef.current = value;
+  onChangeRef.current = onChange;
+
+  // Audio recorder refs (strict track/timer/URL cleanup)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingSecondsRef = useRef(0);
+  const recordedClipUrlRef = useRef<string | null>(null);
+  const discardOnStopRef = useRef(false);
+
+  const stopRecordingTimer = useCallback(() => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+  }, []);
+
+  const stopMediaTracks = useCallback(() => {
+    const stream = mediaStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        track.onended = null;
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const revokeRecordedClip = useCallback(() => {
+    if (recordedClipUrlRef.current) {
+      URL.revokeObjectURL(recordedClipUrlRef.current);
+      recordedClipUrlRef.current = null;
+    }
+    setRecordedClip(null);
+  }, []);
+
+  const cleanupRecognition = useCallback((abort = true) => {
+    isDictationActiveRef.current = false;
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      rec.onstart = null;
+      try {
+        if (abort) rec.abort();
+        else rec.stop();
+      } catch {
+        // Ignore already-stopped recognition errors
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -73,11 +168,31 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, []);
 
+  // Full cleanup on unmount for both voice typing and audio recording
   useEffect(() => {
     return () => {
-      recognitionRef.current?.stop?.();
+      cleanupRecognition(true);
+      stopRecordingTimer();
+      discardOnStopRef.current = true;
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.onerror = null;
+        try {
+          if (recorder.state !== 'inactive') recorder.stop();
+        } catch {
+          // Ignore recorder teardown errors
+        }
+      }
+      stopMediaTracks();
+      if (recordedClipUrlRef.current) {
+        URL.revokeObjectURL(recordedClipUrlRef.current);
+        recordedClipUrlRef.current = null;
+      }
     };
-  }, []);
+  }, [cleanupRecognition, stopMediaTracks, stopRecordingTimer]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -86,46 +201,353 @@ export const Composer: React.FC<ComposerProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [value, inputRef]);
 
-  const toggleDictation = () => {
+  // --- Voice Typing (Web Speech API) ---
+  const stopDictation = useCallback(() => {
+    isDictationActiveRef.current = false;
+    setDictationInterim('');
+    const rec = recognitionRef.current;
+    if (rec) {
+      try {
+        rec.stop();
+      } catch {
+        cleanupRecognition(true);
+      }
+    }
+    setIsDictating(false);
+  }, [cleanupRecognition]);
+
+  const toggleDictation = async () => {
+    setDictationError(null);
+
+    if (isDictating || isDictationActiveRef.current) {
+      stopDictation();
+      return;
+    }
+
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
-      onOpenVoiceMode();
+      setDictationError(
+        'Voice typing is not supported in this browser. Try Chrome, Edge, or Safari, or type your message directly.'
+      );
       return;
     }
 
-    if (isDictating && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsDictating(false);
+    // Prevent microphone conflict with active audio recording
+    if (recordingState === 'recording' || recordingState === 'paused' || recordingState === 'requesting') {
+      setDictationError('Stop the active audio recording before starting voice typing.');
       return;
     }
+
+    // Ensure no duplicate recognition instance is left alive
+    cleanupRecognition(true);
+
+    // Explicitly snapshot the existing input text BEFORE dictation begins
+    dictationBaseTextRef.current = latestValueRef.current;
+    dictationCommittedRef.current = '';
+    setDictationInterim('');
 
     try {
       const recognition = new SpeechRecognition();
-      recognition.lang = 'en-US';
-      recognition.interimResults = false;
-      recognition.continuous = false;
+      recognition.lang = navigator.language || 'en-US';
+      recognition.interimResults = true;
+      recognition.continuous = true;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
+        isDictationActiveRef.current = true;
+        setIsDictating(true);
+        setDictationError(null);
+      };
 
       recognition.onresult = (event: any) => {
-        const transcript = Array.from(event.results)
-          .map((res: any) => res[0]?.transcript || '')
-          .join(' ')
-          .trim();
-        if (transcript) {
-          onChange(value ? `${value.trimEnd()} ${transcript}` : transcript);
+        if (recognitionRef.current !== recognition || !isDictationActiveRef.current) return;
+        let interimBatch = '';
+        let committedChanged = false;
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const text = String(result?.[0]?.transcript || '').trim();
+          if (!text) continue;
+          if (result.isFinal) {
+            dictationCommittedRef.current = mergeTranscriptSegments(
+              dictationCommittedRef.current,
+              text
+            );
+            committedChanged = true;
+          } else {
+            interimBatch = interimBatch ? `${interimBatch} ${text}` : text;
+          }
+        }
+
+        setDictationInterim(interimBatch);
+        const updatedValue = buildDictationValue(
+          dictationBaseTextRef.current,
+          dictationCommittedRef.current,
+          interimBatch
+        );
+        if (committedChanged || interimBatch) {
+          onChangeRef.current(updatedValue);
         }
       };
 
-      recognition.onerror = () => setIsDictating(false);
-      recognition.onend = () => setIsDictating(false);
+      recognition.onerror = (event: any) => {
+        if (recognitionRef.current !== recognition) return;
+        const code = String(event?.error || '');
+        const msg = mapSpeechErrorToMessage(code);
+        if (msg) setDictationError(msg);
+        if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture' || code === 'network' || code === 'language-not-supported') {
+          isDictationActiveRef.current = false;
+          setIsDictating(false);
+          setDictationInterim('');
+        }
+      };
+
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        // Commit any final text cleanly without losing it and release handle
+        if (dictationCommittedRef.current) {
+          const finalText = buildDictationValue(
+            dictationBaseTextRef.current,
+            dictationCommittedRef.current,
+            ''
+          );
+          onChangeRef.current(finalText);
+        }
+        recognitionRef.current = null;
+        isDictationActiveRef.current = false;
+        setDictationInterim('');
+        setIsDictating(false);
+      };
 
       recognitionRef.current = recognition;
-      recognition.start();
+      isDictationActiveRef.current = true;
       setIsDictating(true);
-    } catch {
+      recognition.start();
+    } catch (err) {
+      cleanupRecognition(true);
       setIsDictating(false);
+      setDictationInterim('');
+      setDictationError(mapMediaErrorToMessage(err));
     }
+  };
+
+  // --- Audio Recording (MediaRecorder + getUserMedia) ---
+  const startDurationTimer = useCallback(() => {
+    stopRecordingTimer();
+    recordingTimerRef.current = setInterval(() => {
+      recordingSecondsRef.current += 1;
+      setRecordingSeconds(recordingSecondsRef.current);
+    }, 1000);
+  }, [stopRecordingTimer]);
+
+  const startAudioRecording = async () => {
+    setRecordingError(null);
+
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== 'inactive'
+    ) {
+      return;
+    }
+
+    if (isDictating || isDictationActiveRef.current) {
+      stopDictation();
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setRecordingError(
+        'Audio recording is not supported in this browser. Try a modern version of Chrome, Edge, Firefox, or Safari.'
+      );
+      return;
+    }
+
+    // Replace any previous unattached clip safely
+    revokeRecordedClip();
+    discardOnStopRef.current = false;
+    audioChunksRef.current = [];
+    recordingSecondsRef.current = 0;
+    setRecordingSeconds(0);
+    setRecordingState('requesting');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const selectedMime = selectSupportedAudioMimeType(
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? (m) => MediaRecorder.isTypeSupported(m)
+          : undefined
+      );
+      const recorder = selectedMime
+        ? new MediaRecorder(stream, { mimeType: selectedMime })
+        : new MediaRecorder(stream);
+
+      setCanPauseRecording(typeof recorder.pause === 'function' && typeof recorder.resume === 'function');
+
+      stream.getTracks().forEach((track) => {
+        track.onended = () => {
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            setRecordingError('Microphone disconnected while recording.');
+            try {
+              mediaRecorderRef.current.stop();
+            } catch {
+              stopRecordingTimer();
+              stopMediaTracks();
+              setRecordingState('idle');
+            }
+          }
+        };
+      });
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        stopRecordingTimer();
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+        setRecordingError('Recording failed unexpectedly. Please check your microphone and try again.');
+        setRecordingState('idle');
+      };
+
+      recorder.onstop = () => {
+        stopRecordingTimer();
+        stopMediaTracks();
+        const shouldDiscard = discardOnStopRef.current;
+        discardOnStopRef.current = false;
+        const mimeType = recorder.mimeType || selectedMime || 'audio/webm';
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        mediaRecorderRef.current = null;
+
+        if (shouldDiscard) {
+          setRecordingSeconds(0);
+          recordingSecondsRef.current = 0;
+          setRecordingState('idle');
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size === 0) {
+          setRecordingError('The recording was empty. Please speak into your microphone and try again.');
+          setRecordingState('idle');
+          return;
+        }
+
+        const url = URL.createObjectURL(blob);
+        recordedClipUrlRef.current = url;
+        setRecordedClip({
+          blob,
+          url,
+          mimeType,
+          durationSec: recordingSecondsRef.current,
+        });
+        setRecordingState('recorded');
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setRecordingState('recording');
+      startDurationTimer();
+    } catch (err) {
+      stopRecordingTimer();
+      stopMediaTracks();
+      mediaRecorderRef.current = null;
+      setRecordingState('idle');
+      setRecordingError(mapMediaErrorToMessage(err));
+    }
+  };
+
+  const pauseOrResumeRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder) return;
+    try {
+      if (recorder.state === 'recording' && typeof recorder.pause === 'function') {
+        recorder.pause();
+        stopRecordingTimer();
+        setRecordingState('paused');
+      } else if (recorder.state === 'paused' && typeof recorder.resume === 'function') {
+        recorder.resume();
+        startDurationTimer();
+        setRecordingState('recording');
+      }
+    } catch {
+      setRecordingError('Could not change recording pause state in this browser.');
+    }
+  };
+
+  const stopAudioRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') {
+      stopRecordingTimer();
+      stopMediaTracks();
+      setRecordingState('idle');
+      return;
+    }
+    try {
+      recorder.stop();
+    } catch {
+      stopRecordingTimer();
+      stopMediaTracks();
+      mediaRecorderRef.current = null;
+      setRecordingState('idle');
+    }
+  };
+
+  const discardAudioRecording = () => {
+    setRecordingError(null);
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      discardOnStopRef.current = true;
+      try {
+        recorder.stop();
+      } catch {
+        stopRecordingTimer();
+        stopMediaTracks();
+        mediaRecorderRef.current = null;
+        setRecordingState('idle');
+      }
+      return;
+    }
+    stopRecordingTimer();
+    stopMediaTracks();
+    revokeRecordedClip();
+    setRecordingSeconds(0);
+    recordingSecondsRef.current = 0;
+    setRecordingState('idle');
+  };
+
+  const attachRecordedClip = () => {
+    if (!recordedClip) return;
+    const baseMime = normalizeAudioMimeBase(recordedClip.mimeType);
+    const ext = getAudioFileExtension(baseMime);
+    const fileName = `voice-note-${formatRecordingDuration(recordedClip.durationSec).replace(':', 'm')}s.${ext}`;
+    const file = new File([recordedClip.blob], fileName, { type: baseMime });
+
+    if (onAttachRecordedAudio) {
+      onAttachRecordedAudio(file);
+    } else if (typeof DataTransfer !== 'undefined') {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      onAddAttachments(dt.files);
+    }
+
+    revokeRecordedClip();
+    setRecordingSeconds(0);
+    recordingSecondsRef.current = 0;
+    setRecordingState('idle');
+    inputRef.current?.focus();
   };
 
   const activeModel = MODEL_MODES.find((m) => m.id === modelMode) ?? MODEL_MODES[0];
@@ -306,8 +728,8 @@ export const Composer: React.FC<ComposerProps> = ({
               : 'border-outline-variant focus-within:border-primary'
           }`}
         >
-          {/* Attachment Rejection Notice */}
-          {attachmentError && (
+          {/* Voice Typing / Audio Recording / Attachment Notices */}
+          {(attachmentError || dictationError || recordingError) && (
             <div
               role="alert"
               className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-error-container/40 border border-error/40 text-xs text-on-error-container"
@@ -316,20 +738,154 @@ export const Composer: React.FC<ComposerProps> = ({
                 <span className="material-symbols-outlined text-sm text-error shrink-0" aria-hidden="true">
                   warning
                 </span>
-                <span className="truncate">{attachmentError}</span>
+                <span className="break-words">{recordingError || dictationError || attachmentError}</span>
               </span>
-              {onDismissAttachmentError && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingError(null);
+                  setDictationError(null);
+                  onDismissAttachmentError?.();
+                }}
+                aria-label="Dismiss notice"
+                className="text-on-error-container/80 hover:text-on-error-container shrink-0"
+              >
+                <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                  close
+                </span>
+              </button>
+            </div>
+          )}
+
+          {/* Voice Typing Live Status Indicator */}
+          {isDictating && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-surface-container-high border border-primary/40 text-xs text-on-surface"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-error animate-pulse shrink-0" aria-hidden="true" />
+                <span className="font-medium shrink-0">Listening…</span>
+                {dictationInterim && (
+                  <span className="text-on-surface-variant truncate italic">{dictationInterim}</span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={stopDictation}
+                className="px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-[11px] font-medium hover:bg-surface-container-highest shrink-0"
+              >
+                Stop
+              </button>
+            </div>
+          )}
+
+          {/* Standalone Audio Recording Bar (MediaRecorder) */}
+          {(recordingState === 'requesting' ||
+            recordingState === 'recording' ||
+            recordingState === 'paused') && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-container-high border border-outline-variant text-xs text-on-surface"
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                    recordingState === 'recording'
+                      ? 'bg-error animate-pulse'
+                      : recordingState === 'paused'
+                      ? 'bg-amber-400'
+                      : 'bg-primary animate-pulse'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="font-medium">
+                  {recordingState === 'requesting'
+                    ? 'Requesting microphone…'
+                    : recordingState === 'paused'
+                    ? 'Recording paused'
+                    : 'Recording audio'}
+                </span>
+                <span className="font-mono text-secondary tabular-nums">
+                  {formatRecordingDuration(recordingSeconds)}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {canPauseRecording && (recordingState === 'recording' || recordingState === 'paused') && (
+                  <button
+                    type="button"
+                    onClick={pauseOrResumeRecording}
+                    aria-label={recordingState === 'paused' ? 'Resume recording' : 'Pause recording'}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-highest text-[11px] font-medium transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                      {recordingState === 'paused' ? 'play_arrow' : 'pause'}
+                    </span>
+                    <span>{recordingState === 'paused' ? 'Resume' : 'Pause'}</span>
+                  </button>
+                )}
+                {(recordingState === 'recording' || recordingState === 'paused') && (
+                  <button
+                    type="button"
+                    onClick={stopAudioRecording}
+                    aria-label="Stop recording"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-primary-container text-on-primary-container hover:bg-primary hover:text-on-primary text-[11px] font-medium transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                      stop
+                    </span>
+                    <span>Stop</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onDismissAttachmentError}
-                  aria-label="Dismiss attachment error"
-                  className="text-on-error-container/80 hover:text-on-error-container shrink-0"
+                  onClick={discardAudioRecording}
+                  aria-label="Cancel recording"
+                  className="inline-flex items-center justify-center w-7 h-7 rounded-md text-on-surface-variant hover:text-error hover:bg-surface-container transition-colors"
+                  title="Discard recording"
                 >
                   <span className="material-symbols-outlined text-sm" aria-hidden="true">
-                    close
+                    delete
                   </span>
                 </button>
-              )}
+              </div>
+            </div>
+          )}
+
+          {/* Completed Audio Recording Review & Playback */}
+          {recordingState === 'recorded' && recordedClip && (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 px-3 py-2.5 rounded-lg bg-surface-container-high border border-secondary/40">
+              <div className="flex items-center gap-2 flex-1 min-w-0">
+                <audio
+                  controls
+                  src={recordedClip.url}
+                  preload="metadata"
+                  className="h-8 w-full min-w-[160px]"
+                  aria-label="Recorded audio preview"
+                />
+              </div>
+              <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
+                  {formatRecordingDuration(recordedClip.durationSec)} ·{' '}
+                  {Math.max(1, Math.round(recordedClip.blob.size / 1024))} KB
+                </span>
+                <button
+                  type="button"
+                  onClick={discardAudioRecording}
+                  aria-label="Discard audio recording"
+                  className="px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant text-[11px] font-medium text-on-surface-variant hover:text-error hover:border-error/40 transition-colors"
+                >
+                  Discard
+                </button>
+                <button
+                  type="button"
+                  onClick={attachRecordedClip}
+                  aria-label="Attach audio recording"
+                  className="px-2.5 py-1 rounded-md bg-primary-container text-on-primary-container hover:bg-primary hover:text-on-primary text-[11px] font-medium transition-colors"
+                >
+                  Attach
+                </button>
+              </div>
             </div>
           )}
 
@@ -347,7 +903,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     className="inline-flex items-center gap-1.5 hover:text-primary transition-colors min-w-0"
                     title="Inspect attachment"
                   >
-                    {att.previewUrl ? (
+                    {att.previewUrl && att.mimeType.startsWith('image/') ? (
                       <img
                         src={att.previewUrl}
                         alt={att.name}
@@ -356,7 +912,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       />
                     ) : (
                       <span className="material-symbols-outlined text-base text-secondary shrink-0" aria-hidden="true">
-                        description
+                        {att.mimeType.startsWith('audio/') ? 'graphic_eq' : 'description'}
                       </span>
                     )}
                     <span className="truncate max-w-[130px]">{att.name}</span>
@@ -509,17 +1065,54 @@ export const Composer: React.FC<ComposerProps> = ({
             <div className="flex items-center gap-1 ml-auto">
               <button
                 type="button"
-                onClick={toggleDictation}
-                aria-label="Dictate with microphone"
-                title={isDictating ? 'Stop dictation' : 'Dictate with microphone'}
-                className={`inline-flex items-center justify-center w-9 h-9 rounded-full transition-colors duration-100 ${
+                onClick={() => void toggleDictation()}
+                aria-label={isDictating ? 'Stop voice typing' : 'Voice typing (speech-to-text)'}
+                aria-pressed={isDictating}
+                title={isDictating ? 'Stop voice typing' : 'Voice typing (speech-to-text)'}
+                className={`inline-flex items-center justify-center w-9 h-9 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-100 ${
                   isDictating
                     ? 'bg-error-container text-error animate-pulse'
                     : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface'
                 }`}
               >
                 <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  mic
+                  {isDictating ? 'mic_off' : 'mic'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (recordingState === 'recording' || recordingState === 'paused') {
+                    stopAudioRecording();
+                  } else {
+                    void startAudioRecording();
+                  }
+                }}
+                disabled={recordingState === 'requesting'}
+                aria-label={
+                  recordingState === 'recording' || recordingState === 'paused'
+                    ? 'Stop audio recording'
+                    : 'Record audio clip'
+                }
+                aria-pressed={recordingState === 'recording' || recordingState === 'paused'}
+                title={
+                  recordingState === 'recording' || recordingState === 'paused'
+                    ? 'Stop audio recording'
+                    : 'Record audio clip'
+                }
+                className={`inline-flex items-center justify-center w-9 h-9 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary transition-colors duration-100 disabled:opacity-60 ${
+                  recordingState === 'recording'
+                    ? 'bg-error-container text-error animate-pulse'
+                    : recordingState === 'paused'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  {recordingState === 'recording' || recordingState === 'paused'
+                    ? 'stop_circle'
+                    : 'fiber_manual_record'}
                 </span>
               </button>
 

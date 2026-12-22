@@ -14,12 +14,16 @@ import { MemoryView } from './components/MemoryView';
 import { WorkspaceView } from './components/WorkspaceView';
 import { LoginPage } from './components/LoginPage';
 import {
-  INITIAL_CONVERSATIONS,
-  INITIAL_MEMORIES,
-  INITIAL_PROJECTS,
+  DEFAULT_SETTINGS,
+  LEGACY_SEED_IDS,
   MODEL_MODES,
 } from './data/seedData';
-import { auth, signOutUser } from './lib/firebase';
+import {
+  auth,
+  consumeOAuthRedirectResult,
+  resendVerificationEmail,
+  signOutUser,
+} from './lib/firebase';
 import {
   ActiveWorkspaceView,
   AgentRun,
@@ -31,10 +35,12 @@ import {
   LibraryItem,
   MemoryCategory,
   MemoryItem,
+  MessageTokenUsage,
   ModelMode,
   ProjectItem,
   RetrievedMemoryRef,
   SecurityPipelineReport,
+  TokenUsageSnapshot,
   ToolId,
   UserSettings,
   VerificationReport,
@@ -49,14 +55,17 @@ import {
   toRetrievedRefs,
 } from './utils/memoryEngine';
 import {
+  clearFirestoreSyncCaches,
   deleteCloudConversation,
   deleteCloudMemory,
   deleteCloudProject,
   ensureUserProfile,
+  isCurrentUserAdmin,
   loadCloudConversations,
   loadCloudFeedback,
   loadCloudMemories,
   loadCloudProjects,
+  recordUserDirectoryEntry,
   saveCloudFeedback,
   upsertCloudConversation,
   upsertCloudMemory,
@@ -72,7 +81,6 @@ import {
   loadMemories,
   loadProjects,
   loadSettings,
-  resetAllWorkspaceData,
   saveAgentRuns,
   saveConversations,
   saveFeedback,
@@ -82,25 +90,25 @@ import {
   saveSettings,
   setActiveStorageScope,
 } from './utils/storage';
-import { isAllowedRasterImageMime, normalizeMimeType } from './utils/security';
+import { isAllowedAudioMime, isAllowedRasterImageMime, normalizeMimeType } from './utils/security';
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-const SEED_MEMORY_IDS = new Set(INITIAL_MEMORIES.map((m) => m.id));
-const SEED_CONV_IDS = new Set(INITIAL_CONVERSATIONS.map((c) => c.id));
-const SEED_PROJECT_IDS = new Set(INITIAL_PROJECTS.map((p) => p.id));
+const SEED_MEMORY_IDS = LEGACY_SEED_IDS.memories;
+const SEED_CONV_IDS = LEGACY_SEED_IDS.conversations;
+const SEED_PROJECT_IDS = LEGACY_SEED_IDS.projects;
 
 function mergeCloudWithLocal<T extends { id: string }>(
   cloudItems: T[],
   localItems: T[],
   seedIds: Set<string>
 ): T[] {
-  if (cloudItems.length === 0) return localItems;
-  const cloudIds = new Set(cloudItems.map((i) => i.id));
+  const cleanCloud = cloudItems.filter((i) => !seedIds.has(i.id));
+  const cloudIds = new Set(cleanCloud.map((i) => i.id));
   const localCustom = localItems.filter((i) => !seedIds.has(i.id) && !cloudIds.has(i.id));
-  return [...localCustom, ...cloudItems];
+  return [...localCustom, ...cleanCloud];
 }
 
 const MAX_BINARY_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -111,6 +119,7 @@ async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
   const normMime = normalizeMimeType(file.type);
   const isPdf = normMime === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   const isImage = normMime.startsWith('image/');
+  const isAudio = isAllowedAudioMime(normMime);
 
   if (isImage && !isAllowedRasterImageMime(normMime)) {
     throw new Error(
@@ -118,9 +127,9 @@ async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
     );
   }
 
-  if (isImage || isPdf) {
+  if (isImage || isPdf || isAudio) {
     if (file.size > MAX_BINARY_ATTACHMENT_BYTES) {
-      throw new Error(`"${file.name}" exceeds the 10 MB limit for images and PDFs.`);
+      throw new Error(`"${file.name}" exceeds the 10 MB limit for images, PDFs, and audio clips.`);
     }
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -135,7 +144,7 @@ async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
       mimeType: isPdf ? 'application/pdf' : normMime,
       size: file.size,
       dataBase64: base64,
-      previewUrl: isImage ? dataUrl : undefined,
+      previewUrl: isImage ? dataUrl : isAudio ? URL.createObjectURL(file) : undefined,
     };
   }
 
@@ -163,14 +172,14 @@ export default function App() {
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const [showLoginPage, setShowLoginPage] = useState<boolean>(
     () => typeof window !== 'undefined' && window.location.pathname === '/login'
   );
 
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(
-    () => loadConversations()[0]?.id ?? null
-  );
-  const [isShowingWelcome, setIsShowingWelcome] = useState(false);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [isShowingWelcome, setIsShowingWelcome] = useState(true);
   const [activeView, setActiveView] = useState<ActiveWorkspaceView>('chat');
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
@@ -190,6 +199,10 @@ export default function App() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [verifyingMessageId, setVerifyingMessageId] = useState<string | null>(null);
   const [storageScopeTick, setStorageScopeTick] = useState(0);
+  const [tokenUsage, setTokenUsage] = useState<TokenUsageSnapshot | null>(null);
+  const [tokenUsageLoading, setTokenUsageLoading] = useState(false);
+  const [tokenUsageError, setTokenUsageError] = useState<string | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'usage'>('general');
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
@@ -253,40 +266,78 @@ export default function App() {
     }
   }, []);
 
+  const refreshTokenUsage = useCallback(async () => {
+    const current = auth.currentUser;
+    if (!current) {
+      setTokenUsage(null);
+      setTokenUsageError(null);
+      return;
+    }
+    setTokenUsageLoading(true);
+    setTokenUsageError(null);
+    try {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch('/api/usage', { headers: authHeaders });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to load token usage.');
+      }
+      if (data?.usage) {
+        setTokenUsage(data.usage as TokenUsageSnapshot);
+      }
+    } catch (err) {
+      setTokenUsageError(err instanceof Error ? err.message : 'Unable to load token usage.');
+    } finally {
+      setTokenUsageLoading(false);
+    }
+  }, [getAuthHeaders]);
+
+  // Process any pending OAuth redirect callback gracefully on load
+  useEffect(() => {
+    void consumeOAuthRedirectResult();
+  }, []);
+
   // Firebase Auth listener & UID-scoped hydration / cleanup
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      const nextUid = user && user.emailVerified ? user.uid : null;
+      const nextUid = user?.uid ?? null;
       const hadSignedInUser = prevUidRef.current !== null;
       prevUidRef.current = nextUid;
 
       setFirebaseUser(user);
       setAuthReady(true);
 
+      if (user) {
+        void recordUserDirectoryEntry(user).catch((err) => {
+          console.error('Directory sync notice:', err);
+        });
+      }
+
       if (!nextUid || !user) {
         if (hadSignedInUser) {
-          // Guard saves during scope transition so prior UID state never leaks into guest namespace
+          // Always clear in-memory state and Firestore doc caches cleanly when signing out so accounts never bleed into each other.
           skipSaveRef.current = true;
+          clearFirestoreSyncCaches();
           setActiveStorageScope(null);
-          const guestConvs = loadConversations();
-          setConversations(guestConvs);
-          setProjects(loadProjects());
-          setLibrary(loadLibrary());
-          setMemories(loadMemories());
-          setAgentRuns(loadAgentRuns());
-          setFeedbackEntries(loadFeedback());
-          const guestSettings = loadSettings();
-          setSettings(guestSettings);
-          setModelMode(guestSettings.defaultModelMode);
-          setActiveConversationId(guestConvs[0]?.id ?? null);
+          setConversations([]);
+          setProjects([]);
+          setLibrary([]);
+          setMemories([]);
+          setAgentRuns([]);
+          setFeedbackEntries([]);
+          setSettings(DEFAULT_SETTINGS);
+          setModelMode(DEFAULT_SETTINGS.defaultModelMode);
+          setActiveConversationId(null);
           setActiveProjectId(null);
-          setIsShowingWelcome(false);
+          setIsShowingWelcome(true);
+          setTokenUsage(null);
+          setTokenUsageError(null);
           setStorageScopeTick((t) => t + 1);
         }
         return;
       }
 
-      // Guard saves during scope transition so guest state never overwrites the signed-in UID's localStorage
+      // Guard saves during scope transition and isolate storage to this exact UID (even before email verification).
       skipSaveRef.current = true;
       setActiveStorageScope(nextUid);
       const scopedConvs = loadConversations();
@@ -297,19 +348,24 @@ export default function App() {
       setAgentRuns(loadAgentRuns());
       setFeedbackEntries(loadFeedback());
       const scopedSettings = loadSettings();
-      setSettings(scopedSettings);
+      setSettings({
+        ...scopedSettings,
+        userName: user.displayName || scopedSettings.userName,
+        userEmail: user.email || scopedSettings.userEmail,
+      });
       setModelMode(scopedSettings.defaultModelMode);
       setActiveConversationId(scopedConvs[0]?.id ?? null);
       setActiveProjectId(null);
+      setIsShowingWelcome(scopedConvs.length === 0);
       setStorageScopeTick((t) => t + 1);
+
+      // Cloud Firestore sync requires verified email per firestore.rules.
+      if (!user.emailVerified) {
+        return;
+      }
 
       try {
         await ensureUserProfile(user);
-        setSettings((prev) => ({
-          ...prev,
-          userName: user.displayName || prev.userName,
-          userEmail: user.email || prev.userEmail,
-        }));
 
         const [cloudMems, cloudConvs, cloudProjs, cloudFb] = await Promise.all([
           loadCloudMemories(user),
@@ -322,13 +378,12 @@ export default function App() {
           setMemories((local) => mergeCloudWithLocal(cloudMems, local, SEED_MEMORY_IDS));
         }
         if (cloudConvs.length > 0) {
-          setConversations((local) => {
-            const merged = mergeCloudWithLocal(cloudConvs, local, SEED_CONV_IDS);
-            setActiveConversationId((curr) =>
-              curr && merged.some((c) => c.id === curr) ? curr : merged[0]?.id ?? null
-            );
-            return merged;
-          });
+          const merged = mergeCloudWithLocal(cloudConvs, scopedConvs, SEED_CONV_IDS);
+          setConversations(merged);
+          setActiveConversationId((curr) =>
+            curr && merged.some((c) => c.id === curr) ? curr : merged[0]?.id ?? null
+          );
+          setIsShowingWelcome(merged.length === 0);
         }
         if (cloudProjs.length > 0) {
           setProjects((local) => mergeCloudWithLocal(cloudProjs, local, SEED_PROJECT_IDS));
@@ -370,6 +425,16 @@ export default function App() {
   }, []);
 
   const cloudSyncUser = firebaseUser && firebaseUser.emailVerified ? firebaseUser : null;
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!firebaseUser) {
+      setTokenUsage(null);
+      setTokenUsageError(null);
+      return;
+    }
+    void refreshTokenUsage();
+  }, [authReady, firebaseUser, refreshTokenUsage]);
 
   const openLoginPage = useCallback(() => {
     setShowLoginPage(true);
@@ -438,6 +503,11 @@ export default function App() {
         );
 
       let collectedSecurityReport: SecurityPipelineReport | undefined;
+      let collectedMessageUsage: MessageTokenUsage | undefined;
+      const requestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const authHeaders = await getAuthHeaders();
 
       if (settings.memoryEnabled && memories.length > 0 && trimmedQuery && !isSimpleGreeting) {
@@ -487,9 +557,15 @@ export default function App() {
       try {
         const response = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-request-id': requestId,
+            ...authHeaders,
+          },
           signal: controller.signal,
           body: JSON.stringify({
+            requestId,
+            conversationId: convSnapshot.id,
             messages: historyMessages.map((m) => ({
               role: m.role,
               content: m.content,
@@ -513,6 +589,9 @@ export default function App() {
 
         if (!response.ok) {
           const errJson = await response.json().catch(() => ({}));
+          if (errJson.usage) {
+            setTokenUsage(errJson.usage as TokenUsageSnapshot);
+          }
           if (errJson.securityReport) {
             collectedSecurityReport = errJson.securityReport as SecurityPipelineReport;
             updateAssistantMsg({ securityReport: collectedSecurityReport });
@@ -526,12 +605,27 @@ export default function App() {
           accumulatedThoughts = data.thoughts || '';
           collectedCitations = data.citations || [];
           collectedSecurityReport = data.securityReport as SecurityPipelineReport | undefined;
+          if (data.usage) {
+            setTokenUsage(data.usage as TokenUsageSnapshot);
+          }
+          if (data.usageTransaction) {
+            const tx = data.usageTransaction;
+            collectedMessageUsage = {
+              inputTokens: tx.inputTokens,
+              outputTokens: tx.outputTokens,
+              thoughtTokens: tx.thoughtTokens,
+              totalTokens: tx.totalTokens,
+              source: tx.source,
+              model: tx.model,
+            };
+          }
           updateAssistantMsg({
             content: accumulatedText,
             thoughts: accumulatedThoughts || undefined,
             citations: collectedCitations.length > 0 ? collectedCitations : undefined,
             retrievedMemories: retrievedRefs.length > 0 ? retrievedRefs : undefined,
             securityReport: collectedSecurityReport,
+            usage: collectedMessageUsage,
             isStreaming: false,
           });
           if (cloudSyncUser && accumulatedText) {
@@ -599,6 +693,21 @@ export default function App() {
             } else if (eventName === 'citations' && Array.isArray(parsed.sources)) {
               collectedCitations = parsed.sources;
               updateAssistantMsg({ citations: collectedCitations });
+            } else if (eventName === 'usage') {
+              if (parsed.usage) {
+                setTokenUsage(parsed.usage as TokenUsageSnapshot);
+              }
+              if (parsed.transaction) {
+                const tx = parsed.transaction;
+                collectedMessageUsage = {
+                  inputTokens: tx.inputTokens,
+                  outputTokens: tx.outputTokens,
+                  thoughtTokens: tx.thoughtTokens,
+                  totalTokens: tx.totalTokens,
+                  source: tx.source,
+                  model: tx.model,
+                };
+              }
             } else if (eventName === 'error') {
               throw new Error(parsed.error || 'Upstream Gemini streaming error.');
             }
@@ -611,6 +720,7 @@ export default function App() {
           citations: collectedCitations.length > 0 ? collectedCitations : undefined,
           retrievedMemories: retrievedRefs.length > 0 ? retrievedRefs : undefined,
           securityReport: collectedSecurityReport,
+          usage: collectedMessageUsage,
           isStreaming: false,
         });
 
@@ -763,11 +873,14 @@ export default function App() {
           fetch('/api/title', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeaders },
-            body: JSON.stringify({ prompt: promptText }),
+            body: JSON.stringify({ prompt: promptText, conversationId: targetConvId }),
           })
         )
         .then((r) => r.json())
         .then((data) => {
+          if (data?.usage) {
+            setTokenUsage(data.usage as TokenUsageSnapshot);
+          }
           if (data?.title) {
             setConversations((prev) =>
               prev.map((c) => {
@@ -803,12 +916,16 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({
+          conversationId: activeConversation.id,
           prompt: precedingUser?.content || '',
           response: targetMsg.content,
           context: targetMsg.retrievedMemories?.map((m) => m.title).join(', ') || '',
         }),
       });
       const data = await res.json();
+      if (data?.usage) {
+        setTokenUsage(data.usage as TokenUsageSnapshot);
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Verification failed.');
       }
@@ -1095,11 +1212,38 @@ export default function App() {
     setAttachments((prev) => [...prev, ...parsed].slice(0, 6));
 
     const hasImage = parsed.some((p) => isAllowedRasterImageMime(p.mimeType));
-    const hasDoc = parsed.some((p) => !isAllowedRasterImageMime(p.mimeType));
-    if (!activeTool) {
+    const hasAudio = parsed.some((p) => isAllowedAudioMime(p.mimeType));
+    const hasDoc = parsed.some(
+      (p) => !isAllowedRasterImageMime(p.mimeType) && !isAllowedAudioMime(p.mimeType)
+    );
+    if (!activeTool && !hasAudio) {
       if (hasImage && !hasDoc) setActiveTool('Image Understanding');
       else if (hasDoc) setActiveTool('Document Analysis');
     }
+  };
+
+  const handleAttachRecordedAudio = async (file: File) => {
+    setAttachmentError(null);
+    if (attachments.length >= 6) {
+      setAttachmentError('Maximum of 6 attachments per message reached. Remove a file to attach audio.');
+      return;
+    }
+    try {
+      const att = await readFileAsAttachment(file);
+      setAttachments((prev) => [...prev, att].slice(0, 6));
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : 'Unable to attach audio recording.');
+    }
+  };
+
+  const handleRemoveAttachment = (id: string) => {
+    setAttachments((prev) => {
+      const removed = prev.find((a) => a.id === id);
+      if (removed?.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(removed.previewUrl);
+      }
+      return prev.filter((a) => a.id !== id);
+    });
   };
 
   const handleSaveToLibrary = (
@@ -1129,23 +1273,6 @@ export default function App() {
     a.download = `nexus-ai-workspace-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  };
-
-  const handleResetWorkspace = () => {
-    resetAllWorkspaceData();
-    const freshConvs = loadConversations();
-    setConversations(freshConvs);
-    setProjects(loadProjects());
-    setLibrary(loadLibrary());
-    setMemories(loadMemories());
-    setAgentRuns([]);
-    setFeedbackEntries([]);
-    const freshSettings = loadSettings();
-    setSettings(freshSettings);
-    setModelMode(freshSettings.defaultModelMode);
-    setActiveConversationId(freshConvs[0]?.id ?? null);
-    setIsShowingWelcome(false);
-    setActiveView('chat');
   };
 
   const currentProject =
@@ -1253,11 +1380,20 @@ export default function App() {
           });
           if (cloudSyncUser) void deleteCloudConversation(cloudSyncUser, id);
         }}
-        onChangeView={(view) => setActiveView(view)}
+        onChangeView={(view) => {
+          if (view === 'settings') setSettingsInitialTab('general');
+          setActiveView(view);
+        }}
         onCollapseDesktop={() => setIsSidebarCollapsedDesktop(true)}
         onCloseMobile={() => setIsSidebarOpenMobile(false)}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
+        tokenUsage={tokenUsage}
+        onOpenUsage={() => {
+          setSettingsInitialTab('usage');
+          setActiveView('settings');
+          void refreshTokenUsage();
+        }}
       />
 
       {/* MAIN CONTENT SHELL */}
@@ -1388,6 +1524,121 @@ export default function App() {
           </div>
         </header>
 
+        {/* Non-blocking email verification banner for unverified email/password sign-ups */}
+        {firebaseUser && !firebaseUser.emailVerified && (
+          <div
+            role="status"
+            className="shrink-0 px-4 py-2 bg-surface-container-high border-b border-primary/30 flex flex-wrap items-center justify-between gap-2 text-xs text-on-surface"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <span className="material-symbols-outlined text-base text-primary shrink-0" aria-hidden="true">
+                mark_email_unread
+              </span>
+              <span className="truncate">
+                {verifyNotice || 'Verify your email address to enable encrypted cloud sync.'}
+              </span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  setVerifyNotice(null);
+                  try {
+                    await resendVerificationEmail(firebaseUser);
+                    setVerifyNotice('Verification email sent. Check your inbox and spam folder.');
+                  } catch {
+                    setVerifyNotice('Could not resend right now. Wait a moment and try again.');
+                  } finally {
+                    setVerifyBusy(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-highest text-[11px] font-medium transition-colors disabled:opacity-60"
+              >
+                Resend email
+              </button>
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  setVerifyNotice(null);
+                  try {
+                    await firebaseUser.reload();
+                    const refreshed = auth.currentUser;
+                    if (refreshed && refreshed.emailVerified) {
+                      await refreshed.getIdToken(true);
+                      await recordUserDirectoryEntry(refreshed).catch(() => undefined);
+                      await ensureUserProfile(refreshed).catch(() => undefined);
+                      setVerifyNotice(null);
+                      window.location.reload();
+                    } else {
+                      setVerifyNotice('Email is not verified yet. Open the link sent to your inbox first.');
+                    }
+                  } catch {
+                    setVerifyNotice('Could not refresh verification status. Please try again.');
+                  } finally {
+                    setVerifyBusy(false);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md bg-primary-container text-on-primary-container hover:bg-primary hover:text-on-primary text-[11px] font-medium transition-colors disabled:opacity-60"
+              >
+                I&apos;ve verified
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Token usage warning / limit reached banner */}
+        {tokenUsage && (tokenUsage.limitReached || tokenUsage.warningActive) && (
+          <div
+            role="status"
+            className={`shrink-0 px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+              tokenUsage.limitReached
+                ? 'bg-error-container/40 border-error/40 text-on-error-container'
+                : 'bg-warning-container/25 border-warning/40 text-on-surface'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <span
+                className={`material-symbols-outlined text-base shrink-0 ${
+                  tokenUsage.limitReached ? 'text-error' : 'text-warning'
+                }`}
+                aria-hidden="true"
+              >
+                {tokenUsage.limitReached ? 'block' : 'warning'}
+              </span>
+              <span className="truncate">
+                {tokenUsage.limitReached
+                  ? `${tokenUsage.limitScope === 'daily' ? 'Daily token limit' : 'Monthly token allowance'} reached. Resets automatically on ${new Date(
+                      tokenUsage.limitScope === 'daily'
+                        ? tokenUsage.nextDailyResetAt
+                        : tokenUsage.nextMonthlyResetAt
+                    ).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.`
+                  : `Approaching your ${
+                      tokenUsage.warningScope === 'daily' ? 'daily limit' : 'monthly allowance'
+                    } (${
+                      tokenUsage.warningScope === 'daily'
+                        ? tokenUsage.dailyUsagePct
+                        : tokenUsage.monthlyUsagePct
+                    }% used).`}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsInitialTab('usage');
+                setActiveView('settings');
+                void refreshTokenUsage();
+              }}
+              className="px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-highest text-[11px] font-medium transition-colors shrink-0"
+            >
+              View Usage
+            </button>
+          </div>
+        )}
+
         {/* MAIN VIEWPORT */}
         {activeView === 'chat' && (
           <>
@@ -1445,14 +1696,27 @@ export default function App() {
               onSelectTool={setActiveTool}
               onSelectModel={setModelMode}
               onAddAttachments={handleAddAttachments}
-              onRemoveAttachment={(id) =>
-                setAttachments((prev) => prev.filter((a) => a.id !== id))
-              }
+              onAttachRecordedAudio={(file) => void handleAttachRecordedAudio(file)}
+              onRemoveAttachment={handleRemoveAttachment}
               onDismissAttachmentError={() => setAttachmentError(null)}
               onPreviewAttachment={(att) => setPreviewAttachment(att)}
               onSend={() => handleSendMessage()}
               onStopStreaming={() => abortControllerRef.current?.abort()}
-              onOpenVoiceMode={() => setIsVoiceModalOpen(true)}
+              onOpenVoiceMode={() => {
+                if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                  try {
+                    const synth = window.speechSynthesis;
+                    if (synth.paused) synth.resume();
+                    const unlock = new SpeechSynthesisUtterance(' ');
+                    unlock.volume = 0;
+                    unlock.rate = 2;
+                    synth.speak(unlock);
+                  } catch {
+                    // Ignore unlock failures on restricted browsers
+                  }
+                }
+                setIsVoiceModalOpen(true);
+              }}
               onOpenAgentMode={() => {
                 if (composerValue.trim()) {
                   setAgentInitialGoal(composerValue.trim());
@@ -1470,6 +1734,7 @@ export default function App() {
               runs={agentRuns}
               initialGoal={agentInitialGoal}
               getAuthHeaders={getAuthHeaders}
+              onUsageUpdate={setTokenUsage}
               onSaveRun={(run) =>
                 setAgentRuns((prev) => {
                   const exists = prev.some((r) => r.id === run.id);
@@ -1496,7 +1761,7 @@ export default function App() {
                     {
                       id: makeId('msg-a'),
                       role: 'assistant',
-                      modelLabel: 'Nexus 4.5 Reasoning',
+                      modelLabel: activeModelObj.label,
                       toolUsed: 'Agent Mode',
                       timestamp: now,
                       content,
@@ -1508,8 +1773,11 @@ export default function App() {
                 setIsShowingWelcome(false);
                 setActiveView('chat');
                 if (cloudSyncUser) {
-                  void upsertCloudMessage(cloudSyncUser, conv, conv.messages[0]);
-                  void upsertCloudMessage(cloudSyncUser, conv, conv.messages[1]);
+                  void (async () => {
+                    await upsertCloudConversation(cloudSyncUser, conv);
+                    await upsertCloudMessage(cloudSyncUser, conv, conv.messages[0]);
+                    await upsertCloudMessage(cloudSyncUser, conv, conv.messages[1]);
+                  })();
                 }
               }}
               onSaveToWorkspace={(title, content) => {
@@ -1561,6 +1829,18 @@ export default function App() {
               }}
               onDeleteProject={(id) => {
                 setProjects((prev) => prev.filter((p) => p.id !== id));
+                if (activeProjectId === id) setActiveProjectId(null);
+                const affected = conversations.filter((c) => c.projectId === id);
+                if (affected.length > 0) {
+                  setConversations((prev) =>
+                    prev.map((c) => (c.projectId === id ? { ...c, projectId: null } : c))
+                  );
+                  if (cloudSyncUser) {
+                    for (const c of affected) {
+                      void upsertCloudConversation(cloudSyncUser, { ...c, projectId: null });
+                    }
+                  }
+                }
                 if (cloudSyncUser) void deleteCloudProject(cloudSyncUser, id);
               }}
               onStartChatInProject={(projectId) => {
@@ -1604,6 +1884,18 @@ export default function App() {
               }}
               onDeleteProject={(id) => {
                 setProjects((prev) => prev.filter((p) => p.id !== id));
+                if (activeProjectId === id) setActiveProjectId(null);
+                const affected = conversations.filter((c) => c.projectId === id);
+                if (affected.length > 0) {
+                  setConversations((prev) =>
+                    prev.map((c) => (c.projectId === id ? { ...c, projectId: null } : c))
+                  );
+                  if (cloudSyncUser) {
+                    for (const c of affected) {
+                      void upsertCloudConversation(cloudSyncUser, { ...c, projectId: null });
+                    }
+                  }
+                }
                 if (cloudSyncUser) void deleteCloudProject(cloudSyncUser, id);
               }}
               onStartChatInProject={(projectId) => {
@@ -1634,6 +1926,13 @@ export default function App() {
           <main className="flex-1 min-h-0 overflow-y-auto">
             <SettingsView
               settings={settings}
+              firebaseUser={firebaseUser}
+              isAdmin={isCurrentUserAdmin(firebaseUser)}
+              initialTab={settingsInitialTab}
+              tokenUsage={tokenUsage}
+              tokenUsageLoading={tokenUsageLoading}
+              tokenUsageError={tokenUsageError}
+              onRefreshTokenUsage={() => void refreshTokenUsage()}
               stats={{
                 conversations: conversations.length,
                 messages: totalMessagesCount,
@@ -1650,12 +1949,17 @@ export default function App() {
               onOpenMemoryPage={() => setActiveView('memory')}
               onExportWorkspace={handleExportWorkspace}
               onClearChats={() => {
+                const toDelete = [...conversations];
                 setConversations([]);
                 setActiveConversationId(null);
                 setIsShowingWelcome(true);
                 setActiveView('chat');
+                if (cloudSyncUser && toDelete.length > 0) {
+                  void Promise.allSettled(
+                    toDelete.map((c) => deleteCloudConversation(cloudSyncUser, c.id))
+                  );
+                }
               }}
-              onResetWorkspace={handleResetWorkspace}
             />
           </main>
         )}

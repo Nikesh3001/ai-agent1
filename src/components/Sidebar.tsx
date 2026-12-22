@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ActiveWorkspaceView, Conversation } from '../types';
+import { ActiveWorkspaceView, Conversation, TokenUsageSnapshot } from '../types';
 
 interface SidebarProps {
   conversations: Conversation[];
@@ -24,6 +24,8 @@ interface SidebarProps {
   onCloseMobile: () => void;
   onSignIn?: () => void;
   onSignOut?: () => void;
+  tokenUsage?: TokenUsageSnapshot | null;
+  onOpenUsage?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -49,6 +51,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   onSignIn,
   onSignOut,
+  tokenUsage = null,
+  onOpenUsage,
 }) => {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
@@ -289,7 +293,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {filtered.length === 0 && (
           <div className="px-2 py-3 text-xs text-on-surface-variant">
-            No conversations match “{searchQuery}”.
+            {searchQuery.trim()
+              ? `No conversations match “${searchQuery}”.`
+              : 'No conversations yet.'}
           </div>
         )}
 
@@ -331,8 +337,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* User Profile Footer */}
-      <div className="p-4 border-t border-outline-variant relative" ref={profileMenuRef}>
+      {/* User Profile & Usage Footer */}
+      <div className="p-4 border-t border-outline-variant relative flex flex-col gap-3" ref={profileMenuRef}>
+        {tokenUsage && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenUsage?.();
+              onCloseMobile();
+            }}
+            className="w-full p-2.5 rounded-lg bg-surface-container-low border border-outline-variant/80 hover:border-primary/50 hover:bg-surface-container transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-medium">
+              <span className="text-on-surface-variant">Token Usage</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  tokenUsage.limitReached
+                    ? 'text-error'
+                    : tokenUsage.warningActive
+                    ? 'text-warning'
+                    : 'text-on-surface'
+                }`}
+              >
+                {tokenUsage.monthlyUsagePct}%
+              </span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-surface-container-highest overflow-hidden mt-1.5">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  tokenUsage.limitReached
+                    ? 'bg-error'
+                    : tokenUsage.warningActive
+                    ? 'bg-warning'
+                    : 'bg-primary'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(0, tokenUsage.monthlyUsagePct))}%` }}
+              />
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-on-surface-variant tabular-nums">
+              <span>{tokenUsage.remainingMonthly.toLocaleString()} left</span>
+              <span>{tokenUsage.monthlyAllowance.toLocaleString()} max</span>
+            </div>
+          </button>
+        )}
+
         {profileMenuOpen && (
           <div className="absolute bottom-full left-4 right-4 mb-2 p-1.5 rounded-lg bg-surface-container-high border border-outline-variant z-30 flex flex-col gap-0.5">
             {isSignedIn ? (

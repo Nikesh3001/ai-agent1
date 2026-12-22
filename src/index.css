@@ -106,6 +106,40 @@
   font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 24;
 }
 
+@keyframes nexus-fade-slide-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes nexus-fade-slide-up-soft {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-fade-slide-up {
+  animation: nexus-fade-slide-up 480ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-fade-slide-up-delayed {
+  animation: nexus-fade-slide-up 520ms cubic-bezier(0.16, 1, 0.3, 1) 70ms both;
+}
+
+.animate-fade-slide-up-soft {
+  animation: nexus-fade-slide-up-soft 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
