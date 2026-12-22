@@ -107,13 +107,102 @@ Every existing and newly registered Firebase user automatically receives an inde
 
 ---
 
-## Security Architecture
+## Security Architecture (Layered Defense-in-Depth)
 
-- **Credential Isolation** — `GEMINI_API_KEY` stays strictly server-side; the browser communicates only through `/api/*` proxy routes.
-- **Authentication & Authorization** — Server verifies Firebase ID tokens via `RS256` against cached Google x509 public keys. `GET /api/usage` always requires a verified user token and ignores client-supplied user IDs; mutating methods on `/api/usage*` return `405 Method Not Allowed`.
-- **Prompt-Injection Defense** — Unicode NFKC normalization, zero-width character stripping, Base64/hex payload decoding, direct/indirect injection classification, defensive-research disambiguation, and nonce-tagged XML `trust="untrusted_data"` boundaries.
-- **Input, Upload & Output Hardening** — Allowlisted MIME types plus binary magic-byte validation (SVG binary uploads blocked), secret/PII redaction across conversation turns, rolling-buffer streaming output auditing, safe markdown URI scheme filtering, and opaque-origin sandboxed iframe code previews.
-- **Network & Abuse Protections** — CSP, HSTS, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, same-origin CSRF checks, per-route body size limits, sliding-window rate limiters, AI concurrency guards, and SSRF IP checks (private, loopback, IPv6-mapped, and octal IP blocking).
+Every request passes through six independent defense layers so no single bypass can compromise user data, credentials, token balances, or AI execution.
+
+```text
+  Incoming Request (Chat / Upload / Tool / Agent / Auth)
+                         │
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 1 · Network & Request Edge                                │
+  │  CSP, HSTS, nosniff, CSRF origin check, body caps, rate/conc.    │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 2 · Identity, Auth & Data Isolation                       │
+  │  RS256 Firebase JWT check, owner-only Firestore rules,           │
+  │  UID-scoped storage, server-only GEMINI_API_KEY                  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 3 · Token & Abuse Protection                              │
+  │  Per-user mutex, requestId idempotency (409), daily/monthly      │
+  │  limits (429), read-only /api/usage (405), 0-token fail release  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 4 · Input, Upload & Memory Screening                      │
+  │  NFKC + zero-width strip, Base64/hex decode, injection filter,   │
+  │  secret/PII redaction, MIME + magic-byte checks, RAG quarantine  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 5 · Prompt & Tool Execution Boundaries                    │
+  │  System instruction hierarchy, nonce XML untrusted boundaries,   │
+  │  runtime canary, AST math (no eval), SSRF guard, human approval  │
+  └──────────────────────┬───────────────────────────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Layer 6 · Output & Client Rendering Guardrails                  │
+  │  Streaming output audit, URI & SVG sanitization, opaque-origin   │
+  │  sandboxed srcdoc iframe previews, scrubbed logs & errors        │
+  └──────────────────────────────────────────────────────────────────┘
+```
+
+### Layer Breakdown
+
+1. **Layer 1 — Network & Request Edge**
+   - Security headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`)
+   - Same-origin CSRF `Origin` validation on state-changing `/api/*` requests
+   - Per-route body size limits (`64kb` / `1mb` / `25mb`)
+   - Sliding-window rate limiters and AI concurrency guards to mitigate DoS and burst abuse
+
+2. **Layer 2 — Identity, Auth & Data Isolation**
+   - Server-side Firebase ID token verification (`RS256` against cached Google x509 public certificates)
+   - Strict owner-only Cloud Firestore security rules with a global catch-all deny
+   - UID-scoped browser `localStorage` and full cache cleanup on sign-out to prevent cross-account data bleed
+   - Server-only `GEMINI_API_KEY` (never bundled or exposed to the client)
+
+3. **Layer 3 — Token & Abuse Protection**
+   - Per-user async mutex preventing concurrent overspending and race conditions
+   - `requestId` idempotency rejecting duplicate replays (`409 DUPLICATE_REQUEST`) without re-invoking the AI provider
+   - Configurable daily and monthly hard caps (`429 TOKEN_LIMIT_EXCEEDED`)
+   - Read-only `/api/usage` (`405 Method Not Allowed` on mutations), strictly bound to verified token UID
+   - Pre-LLM validation errors and security blocks deduct `0` tokens
+
+4. **Layer 4 — Input, Upload & Memory Screening**
+   - Unicode NFKC normalization, zero-width character stripping, and Base64/hex payload decoding
+   - Direct and indirect prompt-injection classification with defensive-research disambiguation
+   - Secret and PII redaction across conversation turns
+   - Strict attachment MIME allowlist plus binary magic-byte validation (SVG binary uploads blocked)
+   - Pre-storage memory screening so suspicious entries are quarantined from RAG retrieval
+
+5. **Layer 5 — Prompt & Tool Execution Boundaries**
+   - Privileged system instruction hierarchy outranking user input, uploaded files, memories, and web results
+   - Nonce-tagged XML `trust="untrusted_data"` boundaries around external or stored content
+   - Runtime-generated server-only canary token to detect prompt-leakage attempts
+   - Allowlisted tools only: safe AST math evaluator (no `eval`), SSRF URL filtering (blocking private, loopback, IPv6-mapped, and octal IP addresses), and human-approved Agent Mode steps
+
+6. **Layer 6 — Output & Client Rendering Guardrails**
+   - Rolling-buffer output auditing on streaming SSE responses
+   - Safe markdown URI scheme filtering and allowlist SVG sanitization
+   - Opaque-origin sandboxed `srcdoc` iframes for code previews (XSS and session-theft isolation)
+   - Sanitized client error responses and scrubbed server logs (no secrets or stack traces leaked)
+
+### Attack-to-Layer Coverage
+
+| Attack Vector | Primary Defense Layers |
+| --- | --- |
+| DDoS / Burst Flooding / Oversized Payloads | Layer 1 |
+| CSRF & Cross-Origin Abuse | Layer 1 |
+| Auth Bypass / Cross-Account Data Access | Layer 2 |
+| Token Tampering / Replay / Race-Condition Overspend | Layer 3 |
+| Direct, Indirect & Encoded Prompt Injection | Layer 4, Layer 5 |
+| Malicious File Uploads / Polyglots / Memory Poisoning | Layer 4 |
+| SSRF / Arbitrary Code Execution / Unsafe Tool Calls | Layer 5 |
+| XSS / SVG Injection / Secret & Prompt Leakage | Layer 4, Layer 5, Layer 6 |
 
 ---
 

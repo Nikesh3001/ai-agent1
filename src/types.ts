@@ -28,9 +28,21 @@ export interface AttachmentItem {
   previewUrl?: string;
 }
 
+export type CitationSourceType =
+  | 'public_record'
+  | 'government'
+  | 'academic'
+  | 'encyclopedia'
+  | 'web';
+
 export interface CitationSource {
   url: string;
   title?: string;
+  sourceType?: CitationSourceType;
+  publisher?: string;
+  date?: string;
+  snippet?: string;
+  relevanceScore?: number;
 }
 
 export interface VerificationReport {

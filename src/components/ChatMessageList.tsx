@@ -460,11 +460,11 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                 </div>
               )}
 
-              {/* Grounded Web Citations */}
+              {/* Grounded Public Record & Web Citations */}
               {msg.citations && msg.citations.length > 0 && (
                 <div className="pt-1 flex flex-col gap-2">
                   <span className="font-label text-xs font-medium text-on-surface-variant">
-                    Sources
+                    Sources ({msg.citations.length})
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {msg.citations.map((src, idx) => {
@@ -476,18 +476,50 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                       } catch {
                         // fallback
                       }
+                      const iconName =
+                        src.sourceType === 'government'
+                          ? 'account_balance'
+                          : src.sourceType === 'public_record'
+                          ? 'description'
+                          : src.sourceType === 'academic'
+                          ? 'school'
+                          : src.sourceType === 'encyclopedia'
+                          ? 'menu_book'
+                          : 'public';
+                      const typeLabel =
+                        src.sourceType === 'government'
+                          ? 'Gov'
+                          : src.sourceType === 'public_record'
+                          ? 'Public'
+                          : src.sourceType === 'academic'
+                          ? 'Paper'
+                          : src.sourceType === 'encyclopedia'
+                          ? 'Ref'
+                          : '';
+                      const tooltipParts = [
+                        src.title || domain,
+                        src.publisher ? `${src.publisher}${src.date ? ` (${src.date})` : ''}` : src.date,
+                        typeof src.relevanceScore === 'number' ? `Relevance: ${src.relevanceScore}/100` : '',
+                        src.snippet,
+                      ].filter(Boolean);
                       return (
                         <a
                           key={idx}
                           href={safeHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-high hover:border-outline text-xs text-on-surface transition-colors max-w-[260px]"
+                          title={tooltipParts.join('\n')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-high hover:border-outline text-xs text-on-surface transition-colors max-w-[280px]"
                         >
                           <span className="material-symbols-outlined text-sm text-secondary shrink-0" aria-hidden="true">
-                            public
+                            {iconName}
                           </span>
                           <span className="truncate">{src.title || domain}</span>
+                          {typeLabel && (
+                            <span className="text-[10px] uppercase tracking-wide text-on-surface-variant shrink-0">
+                              {typeLabel}
+                            </span>
+                          )}
                         </a>
                       );
                     })}
