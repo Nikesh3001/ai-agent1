@@ -36,6 +36,14 @@ test('shouldSearchPublicData auto-enables search for public data and research qu
   assert.equal(shouldSearchPublicData('Write a TypeScript function that sorts an array', null, 'coding', false), false);
   assert.equal(shouldSearchPublicData('Hello', 'Web Search', 'balanced', false), true);
   assert.equal(shouldSearchPublicData('Tell me more', 'Deep Research', 'balanced', false), true);
+  assert.equal(
+    shouldSearchPublicData('search for siva naga nikesh reddy sanagala', null, 'balanced', false),
+    true
+  );
+  assert.equal(shouldSearchPublicData('search about NASA Artemis', null, 'balanced', false), true);
+  assert.equal(shouldSearchPublicData('google OpenAI Codex', null, 'balanced', false), true);
+  assert.equal(shouldSearchPublicData('find information on Nikola Tesla', null, 'balanced', false), true);
+  assert.equal(shouldSearchPublicData('search for bugs in my code', null, 'balanced', false), false);
 });
 
 test('extractPublicSearchQuery removes conversational filler while keeping subject keywords', () => {
@@ -45,6 +53,13 @@ test('extractPublicSearchQuery removes conversational filler while keeping subje
   assert.match(cleaned.toLowerCase(), /renewable energy storage/);
   assert.doesNotMatch(cleaned.toLowerCase(), /various sources/);
   assert.doesNotMatch(cleaned.toLowerCase(), /publicly available data/);
+  assert.equal(
+    extractPublicSearchQuery('search for siva naga nikesh reddy sanagala'),
+    'siva naga nikesh reddy sanagala'
+  );
+  assert.equal(extractPublicSearchQuery('look up Elon Musk'), 'Elon Musk');
+  assert.equal(extractPublicSearchQuery('google OpenAI Codex'), 'OpenAI Codex');
+  assert.equal(extractPublicSearchQuery('find information on Nikola Tesla'), 'Nikola Tesla');
 });
 
 test('selectPublicSources chooses authoritative specialized APIs by topic', () => {
@@ -62,6 +77,7 @@ test('selectPublicSources chooses authoritative specialized APIs by topic', () =
   assert.ok(general.includes('wikidata'));
   assert.ok(general.includes('openalex'));
   assert.ok(general.includes('crossref'));
+  assert.ok(general.includes('github'));
 });
 
 test('rankAndDeduplicateRecords prioritizes relevance, recency, deduplicates, and diversifies publishers', () => {

@@ -46,7 +46,8 @@ export type PublicApiSourceId =
   | 'openalex'
   | 'crossref'
   | 'federal_register'
-  | 'sec_edgar';
+  | 'sec_edgar'
+  | 'github';
 
 const USER_AGENT = 'NEXUS-AI-Research/1.0 (public-knowledge-retrieval)';
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -91,7 +92,7 @@ export function shouldSearchPublicData(
   if (!text || text.length < 8) return false;
 
   const explicitPublicSearchRe =
-    /\b(public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|info(?:rmation)?|databases?|registry|registries|sources?)|search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?)|look\s*up|multiple\s+sources|various\s+sources|cross[- ]?check|verify\s+(?:with|from)\s+sources|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|official\s+(?:records?|filings?|documents?|statistics|stats|reports?)|government\s+(?:data|records?|reports?|regulations?|rules?)|federal\s+register|sec\s+(?:filing|filings|edgar)|10-[kq]\b|8-k\b|def\s*14a|court\s+(?:record|records|case|filing)|patent\s+(?:record|records|filing)|open\s+data|dataset|datasets|census|statistics|stats\s+for|research\s+papers?|scientific\s+papers?|academic\s+papers?|peer[- ]reviewed|doi\b|journal\s+article|wikipedia|wikidata|latest\s+(?:news|data|report|study|research|version|release|law|policy|regulation|update|info)|current\s+(?:status|population|gdp|rate|price|law|policy|ceo|president|leader|version|events?)|recent\s+(?:study|studies|report|reports|news|filing|filings|rulings?|laws?|regulations?|papers?|events?|developments?)|who\s+(?:is|was)\s+the\s+(?:current|latest)|what\s+happened\s+(?:in|with|to)\b|as\s+of\s+20\d{2}|in\s+202[4-9]|https?:\/\/[^\s]+)/i;
+    /\b(public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|info(?:rmation)?|databases?|registry|registries|sources?)|search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?)|look\s*up|google\s+\S+|multiple\s+sources|various\s+sources|cross[- ]?check|verify\s+(?:with|from)\s+sources|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|official\s+(?:records?|filings?|documents?|statistics|stats|reports?)|government\s+(?:data|records?|reports?|regulations?|rules?)|federal\s+register|sec\s+(?:filing|filings|edgar)|10-[kq]\b|8-k\b|def\s*14a|court\s+(?:record|records|case|filing)|patent\s+(?:record|records|filing)|open\s+data|dataset|datasets|census|statistics|stats\s+for|research\s+papers?|scientific\s+papers?|academic\s+papers?|peer[- ]reviewed|doi\b|journal\s+article|wikipedia|wikidata|latest\s+(?:news|data|report|study|research|version|release|law|policy|regulation|update|info)|current\s+(?:status|population|gdp|rate|price|law|policy|ceo|president|leader|version|events?)|recent\s+(?:study|studies|report|reports|news|filing|filings|rulings?|laws?|regulations?|papers?|events?|developments?)|who\s+(?:is|was)\s+the\s+(?:current|latest)|what\s+happened\s+(?:in|with|to)\b|as\s+of\s+20\d{2}|in\s+202[4-9]|https?:\/\/[^\s]+)/i;
 
   if (explicitPublicSearchRe.test(text)) {
     return true;
@@ -107,11 +108,20 @@ export function shouldSearchPublicData(
     return false;
   }
 
+  const codingOnlyRe =
+    /\b(refactor|typescript|javascript|python|react|css|html|tailwind|regex|sql\s+query|substring|in\s+(?:my|this|the)\s+(?:code|file|repo|array|list|string|function|database)|function\s+that|write\s+(?:a|an)\s+(?:function|class|component|script|test|poem|story|essay|email)|debug\s+this|fix\s+this\s+code|explain\s+this\s+code)\b/i;
+
+  // Natural search / lookup requests (e.g. "search for <person/topic>", "search about ...", "find info on ...")
+  const naturalSearchRe =
+    /^(?:(?:hey|hi|hello|please|can\s+you|could\s+you|would\s+you)\s+)*(?:search\s+(?:for|about|up)?|find\s+(?:out\s+)?(?:about|info(?:rmation)?|details|profiles?|results?)?(?:\s+(?:on|about|for))?|lookup|tell\s+me\s+about|what\s+do\s+you\s+know\s+about)\s+\S.{2,}/i;
+
+  if (naturalSearchRe.test(text) && !codingOnlyRe.test(text) && modelMode !== 'coding') {
+    return true;
+  }
+
   // Factual entity / knowledge lookup questions phrased naturally
   const factualQuestionRe =
     /^(?:who|what|where|when)\s+(?:is|are|was|were|did)\b.{10,}/i;
-  const codingOnlyRe =
-    /\b(refactor|typescript|javascript|python|react|css|html|tailwind|regex|sql\s+query|function\s+that|write\s+(?:a|an)\s+(?:function|class|component|script|test|poem|story|essay|email)|debug\s+this|fix\s+this\s+code|explain\s+this\s+code)\b/i;
 
   if (factualQuestionRe.test(text) && !codingOnlyRe.test(text) && modelMode !== 'coding') {
     return true;
@@ -128,13 +138,14 @@ export function extractPublicSearchQuery(rawText: string): string {
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/[\r\n]+/g, ' ')
     .replace(
-      /^(?:hey|hi|hello|please|can\s+you|could\s+you|would\s+you|i\s+want\s+(?:you\s+)?to|help\s+me)\s+/i,
+      /^(?:(?:hey|hi|hello|please|can\s+you|could\s+you|would\s+you|i\s+want\s+(?:you\s+)?to|help\s+me)\s+)+/i,
       ''
     )
     .replace(
-      /^(?:search|find|look\s*up|get|fetch|gather|retrieve|check|tell\s+me)\s+(?:in\s+)?(?:the\s+)?(?:public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|information|info|sources?)|web|internet|various\s+sources|multiple\s+sources)\s*(?:about|for|on|regarding|of)?\s*/i,
+      /^(?:search|find|look\s*up|lookup|google|gather|retrieve|check|tell\s+me)\s+(?:in\s+)?(?:the\s+)?(?:public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|information|info|sources?)|web|internet|various\s+sources|multiple\s+sources|out\s+about|info(?:rmation)?|details|profiles?|results?)?\s*(?:about|for|on|regarding|of)?\s*/i,
       ''
     )
+    .replace(/^(?:who|what)\s+(?:is|are|was|were)\s+/i, '')
     .replace(
       /\b(?:from\s+(?:various|multiple|different|official)\s+sources|and\s+(?:give|provide|share|summarize|explain|list|compare|show|tell)\b.*|mostly\s+related\s+to.*|with\s+(?:citations|sources|key\s+facts|references)|cite\s+sources|please)\b/gi,
       ' '
@@ -180,9 +191,10 @@ export function selectPublicSources(query: string, rawText = ''): PublicApiSourc
   ) {
     sources.add('crossref');
   } else {
-    // General entity/knowledge queries benefit strongly from structured Wikidata + scholarly CrossRef
+    // General entity/knowledge queries benefit strongly from structured Wikidata, CrossRef & public GitHub profiles
     sources.add('wikidata');
     sources.add('crossref');
+    sources.add('github');
   }
 
   return Array.from(sources);
@@ -771,6 +783,97 @@ async function searchSecEdgar(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
+async function searchGitHubUsersOnce(q: string): Promise<any[]> {
+  const url = `https://api.github.com/search/users?q=${encodeURIComponent(q)}&per_page=3`;
+  const data = await fetchJsonWithGuard(url, {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': USER_AGENT,
+  });
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+async function searchGitHub(query: string): Promise<PublicKnowledgeRecord[]> {
+  let items = await searchGitHubUsersOnce(query);
+
+  // Relax long 4+ word names once to trailing 3 words (e.g. full legal name -> commonly listed name)
+  if (items.length === 0) {
+    const words = query.trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 4) {
+      const relaxed = words.slice(-3).join(' ');
+      if (relaxed.length >= 4) {
+        items = await searchGitHubUsersOnce(relaxed);
+      }
+    }
+  }
+
+  if (items.length === 0) return [];
+
+  const topItems = items.slice(0, 2);
+  const enriched = await Promise.allSettled(
+    topItems.map(async (item: any, idx: number): Promise<PublicKnowledgeRecord | null> => {
+      const login = typeof item?.login === 'string' ? item.login.trim() : '';
+      const safeHtmlUrl = toSafeHttpUrl(item?.html_url, { blockPrivateHosts: true });
+      if (!login || !safeHtmlUrl) return null;
+
+      // Fetch public profile fields only (never private emails)
+      const profile = await fetchJsonWithGuard(
+        `https://api.github.com/users/${encodeURIComponent(login)}`,
+        {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': USER_AGENT,
+        }
+      );
+
+      const displayName =
+        typeof profile?.name === 'string' && profile.name.trim()
+          ? sanitizeSnippet(profile.name, 120)
+          : '';
+      const bio = typeof profile?.bio === 'string' ? sanitizeSnippet(profile.bio, 220) : '';
+      const company = typeof profile?.company === 'string' ? sanitizeSnippet(profile.company, 80) : '';
+      const location = typeof profile?.location === 'string' ? sanitizeSnippet(profile.location, 80) : '';
+      const publicRepos =
+        typeof profile?.public_repos === 'number' ? profile.public_repos : undefined;
+      const followers =
+        typeof profile?.followers === 'number' ? profile.followers : undefined;
+      const blog =
+        typeof profile?.blog === 'string' && profile.blog.trim()
+          ? toSafeHttpUrl(profile.blog.trim(), { blockPrivateHosts: true })
+          : null;
+      const updatedAt =
+        typeof profile?.updated_at === 'string' ? profile.updated_at.slice(0, 10) : undefined;
+
+      const title = displayName ? `${displayName} (@${login}) — GitHub` : `@${login} — GitHub`;
+      const parts = [
+        'Public GitHub profile.',
+        bio || '',
+        company ? `Organization: ${company}.` : '',
+        location ? `Location: ${location}.` : '',
+        publicRepos !== undefined ? `Public repositories: ${publicRepos}.` : '',
+        followers !== undefined ? `Followers: ${followers}.` : '',
+        blog ? `Website: ${blog}.` : '',
+      ].filter(Boolean);
+
+      return {
+        id: `gh_${profile?.id ?? item?.id ?? idx}`,
+        title,
+        url: safeHtmlUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 400),
+        publisher: 'GitHub',
+        sourceType: 'public_record',
+        date: updatedAt,
+        relevanceScore: 0,
+      };
+    })
+  );
+
+  return enriched
+    .filter(
+      (r): r is PromiseFulfilledResult<PublicKnowledgeRecord | null> => r.status === 'fulfilled'
+    )
+    .map((r) => r.value)
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
 const SOURCE_RUNNERS: Record<PublicApiSourceId, (q: string) => Promise<PublicKnowledgeRecord[]>> = {
   wikipedia: searchWikipedia,
   wikidata: searchWikidata,
@@ -778,6 +881,7 @@ const SOURCE_RUNNERS: Record<PublicApiSourceId, (q: string) => Promise<PublicKno
   crossref: searchCrossRef,
   federal_register: searchFederalRegister,
   sec_edgar: searchSecEdgar,
+  github: searchGitHub,
 };
 
 const SOURCE_LABELS: Record<PublicApiSourceId, string> = {
@@ -787,6 +891,7 @@ const SOURCE_LABELS: Record<PublicApiSourceId, string> = {
   crossref: 'CrossRef',
   federal_register: 'Federal Register',
   sec_edgar: 'SEC EDGAR',
+  github: 'GitHub',
 };
 
 /**
@@ -827,7 +932,11 @@ export async function searchPublicKnowledge(rawUserText: string): Promise<Public
     }
   }
 
-  const ranked = rankAndDeduplicateRecords(rawRecords, query);
+  const allRanked = rankAndDeduplicateRecords(rawRecords, query);
+  const hasStrongMatch = allRanked.some((r) => r.relevanceScore >= 40);
+  const ranked = hasStrongMatch
+    ? allRanked.filter((r) => r.relevanceScore >= 20)
+    : allRanked;
   const contextText = formatPublicKnowledgeContext(query, ranked);
   const citations: CitationMetadata[] = ranked.map((r) => ({
     url: r.url,
