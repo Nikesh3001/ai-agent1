@@ -60,8 +60,13 @@ import {
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __filename =
+  typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
+    ? fileURLToPath(import.meta.url)
+    : typeof process.argv[1] === 'string'
+      ? path.resolve(process.argv[1])
+      : '';
+const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -459,11 +464,33 @@ function verifySameOriginCsrf(
     if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
       allowedHosts.add(req.headers.host.trim().toLowerCase());
     }
-    if (process.env.APP_URL) {
+    const addAllowedHost = (raw?: string) => {
+      if (!raw || typeof raw !== 'string') return;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === '*') return;
       try {
-        allowedHosts.add(new URL(process.env.APP_URL).host.toLowerCase());
+        allowedHosts.add(new URL(trimmed).host.toLowerCase());
       } catch {
-        // Ignore malformed APP_URL
+        // Support bare host[:port] values without scheme
+        const bare = trimmed.replace(/\/.*$/, '').toLowerCase();
+        if (bare && bare !== '*' && !/\s/.test(bare)) {
+          allowedHosts.add(bare);
+        }
+      }
+    };
+    const envOriginCandidates = [
+      process.env.APP_URL,
+      process.env.URL,
+      process.env.DEPLOY_URL,
+      process.env.DEPLOY_PRIME_URL,
+      process.env.SITE_URL,
+    ];
+    for (const candidate of envOriginCandidates) {
+      addAllowedHost(candidate);
+    }
+    if (typeof process.env.ALLOWED_ORIGINS === 'string' && process.env.ALLOWED_ORIGINS.trim()) {
+      for (const entry of process.env.ALLOWED_ORIGINS.split(',')) {
+        addAllowedHost(entry);
       }
     }
     if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
@@ -994,7 +1021,7 @@ function collectMessageInputText(messages: IncomingMessage[], extraParts: string
   return parts.join('\n');
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -3124,6 +3151,12 @@ async function startServer() {
     res.status(status).json({ error: 'Unable to process the request right now.', code: 'REQUEST_ERROR' });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -3160,4 +3193,18 @@ async function startServer() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-startServer();
+const isServerlessRuntime = Boolean(
+  process.env.NETLIFY ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY_LOCAL ||
+    process.env.LAMBDA_TASK_ROOT
+);
+const isDirectExecution =
+  !isServerlessRuntime &&
+  Boolean(__filename) &&
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectExecution) {
+  startServer();
+}

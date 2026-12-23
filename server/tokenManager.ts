@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export type UsageSource = 'provider' | 'estimated';
@@ -520,10 +521,17 @@ export class TokenManager {
       ...loadTokenConfigFromEnv(),
       ...(options?.config || {}),
     };
+    const isServerlessRuntime = Boolean(
+      process.env.NETLIFY ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME ||
+        process.env.LAMBDA_TASK_ROOT
+    );
+    const defaultLedgerPath = isServerlessRuntime
+      ? path.join(os.tmpdir(), 'nexus-token-ledger.json')
+      : path.resolve(process.cwd(), '.data', 'token-ledger.json');
+
     this.ledgerFilePath =
-      options?.ledgerFilePath === undefined
-        ? path.resolve(process.cwd(), '.data', 'token-ledger.json')
-        : options.ledgerFilePath;
+      options?.ledgerFilePath === undefined ? defaultLedgerPath : options.ledgerFilePath;
 
     this.loadFromDisk();
   }
