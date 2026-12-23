@@ -522,13 +522,14 @@ export default function App() {
               ),
             ])
           : computeLocalVector(trimmedQuery);
-        const ranked = retrieveRelevantMemories(trimmedQuery, memories, queryVec, 6);
+        const memLimit = toolUsed === 'Voice Mode' ? 3 : 4;
+        const ranked = retrieveRelevantMemories(trimmedQuery, memories, queryVec, memLimit);
         if (ranked.length > 0) {
           retrievedRefs = toRetrievedRefs(ranked);
           memoryContextForTurn = ranked
             .map(
               (r) =>
-                `- [P${r.memory.priority ?? 3} · ${r.memory.category}] ${r.memory.title}: ${r.memory.content}`
+                `- [P${r.memory.priority ?? 3} · ${r.memory.category}] ${r.memory.title}: ${r.memory.content.slice(0, 260)}`
             )
             .join('\n');
         }
@@ -554,6 +555,23 @@ export default function App() {
         updateAssistantMsg({ retrievedMemories: retrievedRefs });
       }
 
+      const historyWindow = historyMessages.slice(-(toolUsed === 'Voice Mode' ? 10 : 22));
+      const payloadMessages = historyWindow.map((m, idx) => {
+        const keepFullAttachment = idx >= historyWindow.length - 2;
+        return {
+          role: m.role,
+          content: m.content,
+          attachments: m.attachments?.map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            ...(keepFullAttachment ? { dataBase64: a.dataBase64 } : {}),
+            ...(a.textContent
+              ? { textContent: keepFullAttachment ? a.textContent : a.textContent.slice(0, 600) }
+              : {}),
+          })),
+        };
+      });
+
       try {
         const response = await fetch('/api/chat', {
           method: 'POST',
@@ -566,16 +584,7 @@ export default function App() {
           body: JSON.stringify({
             requestId,
             conversationId: convSnapshot.id,
-            messages: historyMessages.map((m) => ({
-              role: m.role,
-              content: m.content,
-              attachments: m.attachments?.map((a) => ({
-                name: a.name,
-                mimeType: a.mimeType,
-                dataBase64: a.dataBase64,
-                textContent: a.textContent,
-              })),
-            })),
+            messages: payloadMessages,
             modelMode,
             activeTool: toolUsed,
             projectPrompt: projectPrompt || '',
@@ -583,7 +592,11 @@ export default function App() {
             customInstructions: settings.customInstructions,
             responseTone: settings.responseTone,
             feedbackGuidance,
-            stream: settings.streamResponses,
+            clientTimeZone:
+              typeof Intl !== 'undefined'
+                ? Intl.DateTimeFormat().resolvedOptions().timeZone
+                : undefined,
+            stream: toolUsed === 'Voice Mode' ? true : settings.streamResponses,
           }),
         });
 
@@ -599,7 +612,7 @@ export default function App() {
           throw new Error(errJson.error || `Request failed with status ${response.status}`);
         }
 
-        if (!settings.streamResponses) {
+        if (toolUsed !== 'Voice Mode' && !settings.streamResponses) {
           const data = await response.json();
           accumulatedText = data.text || '';
           accumulatedThoughts = data.thoughts || '';
@@ -912,17 +925,19 @@ export default function App() {
     setVerifyingMessageId(assistantMessageId);
     try {
       const authHeaders = await getAuthHeaders();
+      const reqId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `verify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const res = await fetch('/api/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json', 'x-request-id': reqId, ...authHeaders },
         body: JSON.stringify({
+          requestId: reqId,
           conversationId: activeConversation.id,
           prompt: precedingUser?.content || '',
           response: targetMsg.content,
           context: targetMsg.retrievedMemories?.map((m) => m.title).join(', ') || '',
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (data?.usage) {
         setTokenUsage(data.usage as TokenUsageSnapshot);
       }
@@ -1969,7 +1984,12 @@ export default function App() {
         isOpen={isVoiceModalOpen}
         autoSpeak={settings.voiceAutoSpeak}
         voiceRate={settings.voiceRate}
+        voiceName={settings.voiceName}
+        getAuthHeaders={getAuthHeaders}
         onClose={() => setIsVoiceModalOpen(false)}
+        onInterrupt={() => abortControllerRef.current?.abort()}
+        onChangeVoiceRate={(rate) => setSettings((prev) => ({ ...prev, voiceRate: rate }))}
+        onChangeVoiceName={(voiceName) => setSettings((prev) => ({ ...prev, voiceName }))}
         onSendVoicePrompt={async (text, onDelta) => {
           const reply = await handleSendMessage(text, 'Voice Mode', undefined, onDelta);
           return reply || '';

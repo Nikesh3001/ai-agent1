@@ -1,28 +1,37 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_GEMINI_VOICE,
+  GEMINI_VOICE_META,
+  GEMINI_VOICE_PRESETS,
+  type GeminiVoiceName,
+  normalizeGeminiVoice,
+} from '../utils/pcmAudioBuffer';
+import { PcmStreamPlayer } from '../utils/pcmStreamPlayer';
+import {
   computeAdaptiveSilenceMs,
   extractReadySpeechChunk,
   mergeTranscriptSegments,
-  selectFastestVoice,
-  splitIntoSpeakableChunks,
 } from '../utils/voicePipeline';
 
 interface VoiceModeModalProps {
   isOpen: boolean;
   autoSpeak: boolean;
   voiceRate: number;
+  voiceName?: string;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
   onClose: () => void;
+  onInterrupt?: () => void;
+  onChangeVoiceRate?: (rate: number) => void;
+  onChangeVoiceName?: (voice: string) => void;
   onSendVoicePrompt: (text: string, onDelta?: (partialText: string) => void) => Promise<string>;
 }
 
-/** Keep up to 2 utterances queued natively in SpeechSynthesis for gapless sentence transitions. */
-const MAX_INFLIGHT_UTTERANCES = 2;
-/** Watchdog tick to prevent Chrome's silent pause bug during long speech playback. */
-const TTS_WATCHDOG_MS = 10_000;
 /** Backoff caps for seamless SpeechRecognition restart after premature browser stop. */
-const RESTART_BACKOFF_STEPS_MS = [60, 140, 280, 500];
-/** Short tail delay after AI finishes speaking so room/speaker echo doesn't trigger the mic. */
-const RESUME_LISTENING_DELAY_MS = 220;
+const RESTART_BACKOFF_STEPS_MS = [40, 100, 200, 380];
+/** Short acoustic tail after hardware AudioWorklet buffer drains so speaker reverb doesn't re-trigger the mic. */
+const RESUME_LISTENING_DELAY_MS = 120;
+/** Quick speaking-speed presets inspired by low-latency voice assistants. */
+const SPEED_PRESETS = [1.0, 1.15, 1.3, 1.5] as const;
 
 type VoiceState = 'listening' | 'thinking' | 'speaking' | 'error';
 
@@ -30,24 +39,54 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   isOpen,
   autoSpeak,
   voiceRate,
+  voiceName,
+  getAuthHeaders,
   onClose,
+  onInterrupt,
+  onChangeVoiceRate,
+  onChangeVoiceName,
   onSendVoicePrompt,
 }) => {
   const [status, setStatus] = useState<VoiceState>('listening');
   const [errorHint, setErrorHint] = useState<string | null>(null);
+  const [liveCaption, setLiveCaption] = useState<string>('');
+  const [localRate, setLocalRate] = useState<number>(voiceRate || 1.12);
+  const [localVoice, setLocalVoice] = useState<GeminiVoiceName>(normalizeGeminiVoice(voiceName));
+  const [audioLevel, setAudioLevel] = useState<number>(0);
 
   // Store dynamic props in refs so parent re-renders while streaming NEVER tear down the voice session
   const isOpenRef = useRef(isOpen);
   const autoSpeakRef = useRef(autoSpeak);
-  const voiceRateRef = useRef(voiceRate);
+  const voiceRateRef = useRef(voiceRate || 1.12);
+  const localVoiceRef = useRef<GeminiVoiceName>(normalizeGeminiVoice(voiceName));
+  const getAuthHeadersRef = useRef(getAuthHeaders);
   const onCloseRef = useRef(onClose);
+  const onInterruptRef = useRef(onInterrupt);
   const onSendVoicePromptRef = useRef(onSendVoicePrompt);
+
+  // Off-thread AudioWorklet PCM stream player (shared across turns for zero cold-start lag)
+  const playerRef = useRef<PcmStreamPlayer | null>(null);
+
+  useEffect(() => {
+    const nextRate = voiceRate || 1.12;
+    setLocalRate(nextRate);
+    voiceRateRef.current = nextRate;
+    playerRef.current?.setPlaybackRate(nextRate);
+  }, [voiceRate]);
+
+  useEffect(() => {
+    const nextVoice = normalizeGeminiVoice(voiceName);
+    setLocalVoice(nextVoice);
+    localVoiceRef.current = nextVoice;
+    playerRef.current?.setVoice(nextVoice);
+  }, [voiceName]);
 
   useEffect(() => {
     isOpenRef.current = isOpen;
     autoSpeakRef.current = autoSpeak;
-    voiceRateRef.current = voiceRate;
+    getAuthHeadersRef.current = getAuthHeaders;
     onCloseRef.current = onClose;
+    onInterruptRef.current = onInterrupt;
     onSendVoicePromptRef.current = onSendVoicePrompt;
   });
 
@@ -65,20 +104,22 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const startSessionFnRef = useRef<(() => void) | null>(null);
   const beginListeningLoopFnRef = useRef<(() => void) | null>(null);
 
-  // Double-buffered streaming SpeechSynthesis queue refs
-  const speechSessionRef = useRef(0);
-  const ttsQueueRef = useRef<string[]>([]);
-  const inFlightUtterancesRef = useRef(0);
-  /** Strong references so Chromium never garbage-collects active utterances before onend fires. */
-  const activeUtterancesRef = useRef<Set<SpeechSynthesisUtterance>>(new Set());
-  const chunkFallbackTimersRef = useRef<Map<SpeechSynthesisUtterance, ReturnType<typeof setTimeout>>>(
-    new Map()
-  );
+  // Active turn cursor & session token (monotonic counter invalidates stale async streams on interrupt)
+  const voiceSessionRef = useRef(0);
+  const activePlayerTurnIdRef = useRef(0);
   const streamedSpokenCursorRef = useRef(0);
   const hasQueuedFirstChunkRef = useRef(false);
-  const cachedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
-  const streamDoneRef = useRef(false);
-  const watchdogRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const ensurePlayer = useCallback(() => {
+    if (!playerRef.current) {
+      playerRef.current = new PcmStreamPlayer({
+        getAuthHeaders: () => (getAuthHeadersRef.current ? getAuthHeadersRef.current() : Promise.resolve({})),
+        playbackRate: voiceRateRef.current,
+        voice: localVoiceRef.current || DEFAULT_GEMINI_VOICE,
+      });
+    }
+    return playerRef.current;
+  }, []);
 
   const clearTimers = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -95,59 +136,13 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     }
   }, []);
 
-  const clearFallbackTimers = useCallback(() => {
-    for (const timer of chunkFallbackTimersRef.current.values()) {
-      clearTimeout(timer);
-    }
-    chunkFallbackTimersRef.current.clear();
-  }, []);
-
-  const stopWatchdog = useCallback(() => {
-    if (watchdogRef.current) {
-      clearInterval(watchdogRef.current);
-      watchdogRef.current = null;
-    }
-  }, []);
-
-  const startWatchdog = useCallback(() => {
-    if (watchdogRef.current || typeof navigator === 'undefined') return;
-    // Only apply Chrome's silent-pause keepalive on non-Safari browsers
-    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
-    if (isSafari) return;
-
-    watchdogRef.current = setInterval(() => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      const synth = window.speechSynthesis;
-      if (synth.speaking && !synth.paused) {
-        try {
-          synth.pause();
-          synth.resume();
-        } catch {
-          // Safe no-op on browsers that disallow nudge
-        }
-      }
-    }, TTS_WATCHDOG_MS);
-  }, []);
-
   const stopSpeechOutput = useCallback(() => {
-    speechSessionRef.current += 1;
-    ttsQueueRef.current = [];
-    inFlightUtterancesRef.current = 0;
-    streamDoneRef.current = true;
+    voiceSessionRef.current += 1;
     hasQueuedFirstChunkRef.current = false;
-    clearFallbackTimers();
-    activeUtterancesRef.current.clear();
-    stopWatchdog();
-    try {
-      const synth = window.speechSynthesis;
-      // Only cancel when actually speaking/pending to avoid Chromium locking the next speak() call
-      if (synth && (synth.speaking || synth.pending)) {
-        synth.cancel();
-      }
-    } catch {
-      // ignore cancel errors
-    }
-  }, [clearFallbackTimers, stopWatchdog]);
+    activePlayerTurnIdRef.current = 0;
+    setAudioLevel(0);
+    playerRef.current?.stop();
+  }, []);
 
   const stopRecognition = useCallback(() => {
     shouldKeepListeningRef.current = false;
@@ -181,155 +176,82 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     }, delayMs);
   }, []);
 
-  const pumpTtsQueue = useCallback(
-    (sessionId: number) => {
-      if (sessionId !== speechSessionRef.current || !isOpenRef.current) return;
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  const getFullLiveTranscript = useCallback(() => {
+    const active = `${sessionFinalRef.current} ${sessionInterimRef.current}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    return mergeTranscriptSegments(committedTextRef.current, active);
+  }, []);
 
-      const synth = window.speechSynthesis;
-
-      const speakChunk = (chunkText: string, allowCustomVoice: boolean) => {
-        if (sessionId !== speechSessionRef.current || !isOpenRef.current) return;
-
-        const rate = Math.max(0.7, Math.min(2.0, voiceRateRef.current || 1.0));
-        const utterance = new SpeechSynthesisUtterance(chunkText);
-        utterance.lang = 'en-US';
-        utterance.volume = 1.0;
-        utterance.rate = rate;
-        utterance.pitch = 1.0;
-
-        let usedCustomVoice = false;
-        if (allowCustomVoice) {
-          const voice = cachedVoiceRef.current || selectFastestVoice(synth.getVoices());
-          if (voice) {
-            cachedVoiceRef.current = voice;
-            utterance.voice = voice;
-            usedCustomVoice = true;
-          }
-        }
-
-        let settled = false;
-        const cleanupUtterance = () => {
-          const timer = chunkFallbackTimersRef.current.get(utterance);
-          if (timer) {
-            clearTimeout(timer);
-            chunkFallbackTimersRef.current.delete(utterance);
-          }
-          activeUtterancesRef.current.delete(utterance);
-        };
-
-        const advanceQueue = () => {
-          if (settled || sessionId !== speechSessionRef.current) return;
-          settled = true;
-          cleanupUtterance();
-          inFlightUtterancesRef.current = Math.max(0, inFlightUtterancesRef.current - 1);
-          if (ttsQueueRef.current.length > 0) {
-            pumpTtsQueue(sessionId);
-          } else if (inFlightUtterancesRef.current === 0 && streamDoneRef.current) {
-            stopWatchdog();
-            scheduleResumeListening();
-          }
-        };
-
-        utterance.onstart = () => {
-          if (sessionId !== speechSessionRef.current) return;
-          setStatus('speaking');
-        };
-
-        utterance.onend = () => {
-          advanceQueue();
-        };
-
-        utterance.onerror = () => {
-          if (settled || sessionId !== speechSessionRef.current) return;
-          // Retry once with default system voice if custom voice failed silently
-          if (usedCustomVoice) {
-            settled = true;
-            cleanupUtterance();
-            speakChunk(chunkText, false);
-            return;
-          }
-          advanceQueue();
-        };
-
-        // Safety timer in case a browser silently drops the onend callback
-        const estimatedMs = Math.max(4500, Math.ceil((chunkText.length * 105) / rate) + 3000);
-        const fallbackTimer = setTimeout(() => {
-          advanceQueue();
-        }, estimatedMs);
-        chunkFallbackTimersRef.current.set(utterance, fallbackTimer);
-        activeUtterancesRef.current.add(utterance);
-
-        try {
-          if (synth.paused) synth.resume();
-          synth.speak(utterance);
-        } catch {
-          advanceQueue();
-        }
-      };
-
-      while (
-        inFlightUtterancesRef.current < MAX_INFLIGHT_UTTERANCES &&
-        ttsQueueRef.current.length > 0
-      ) {
-        const nextChunk = ttsQueueRef.current.shift();
-        if (!nextChunk) break;
-
-        inFlightUtterancesRef.current += 1;
-        setStatus('speaking');
-        startWatchdog();
-        speakChunk(nextChunk, true);
+  const resetSilenceTimer = useCallback(
+    (transcript: string, onExpire: () => void) => {
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
       }
+      if (!transcript) return;
+      const waitMs = computeAdaptiveSilenceMs(transcript);
+      silenceTimerRef.current = setTimeout(() => {
+        if (shouldKeepListeningRef.current) {
+          onExpire();
+        }
+      }, waitMs);
     },
-    [scheduleResumeListening, startWatchdog, stopWatchdog]
-  );
-
-  const enqueueSpeechText = useCallback(
-    (text: string, sessionId: number) => {
-      if (
-        !autoSpeakRef.current ||
-        sessionId !== speechSessionRef.current ||
-        typeof window === 'undefined' ||
-        !('speechSynthesis' in window)
-      ) {
-        return;
-      }
-      const chunks = splitIntoSpeakableChunks(text);
-      if (chunks.length === 0) return;
-      ttsQueueRef.current.push(...chunks);
-      pumpTtsQueue(sessionId);
-    },
-    [pumpTtsQueue]
+    []
   );
 
   const submitVoiceText = useCallback(
     async (text: string) => {
       const clean = text.trim();
       if (!clean || !isOpenRef.current) {
-        scheduleResumeListening(120);
+        scheduleResumeListening(140);
         return;
       }
 
       stopRecognition();
       stopSpeechOutput();
 
-      const mySession = speechSessionRef.current;
+      const mySession = voiceSessionRef.current;
       streamedSpokenCursorRef.current = 0;
       hasQueuedFirstChunkRef.current = false;
-      streamDoneRef.current = false;
 
       setErrorHint(null);
+      setLiveCaption(clean);
       setStatus('thinking');
 
+      const player = ensurePlayer();
+      const playerTurnId = autoSpeakRef.current
+        ? player.beginTurn({
+            onStarted: () => {
+              if (mySession === voiceSessionRef.current && isOpenRef.current) {
+                setStatus('speaking');
+              }
+            },
+            onLevel: (rms) => {
+              if (mySession === voiceSessionRef.current && isOpenRef.current) {
+                // Smooth clamped amplitude boost for subtle alive orb reactivity
+                setAudioLevel(Math.min(1, rms * 4.5));
+              }
+            },
+            onEnded: () => {
+              if (mySession === voiceSessionRef.current && isOpenRef.current) {
+                setAudioLevel(0);
+                scheduleResumeListening();
+              }
+            },
+          })
+        : 0;
+      activePlayerTurnIdRef.current = playerTurnId;
+
       const flushReadyChunks = (partialRaw: string) => {
-        if (!autoSpeakRef.current || mySession !== speechSessionRef.current) return;
+        if (!autoSpeakRef.current || mySession !== voiceSessionRef.current) return;
 
         if (partialRaw.length < streamedSpokenCursorRef.current) {
           streamedSpokenCursorRef.current = partialRaw.length;
           return;
         }
 
-        while (mySession === speechSessionRef.current) {
+        while (mySession === voiceSessionRef.current) {
           const ready = extractReadySpeechChunk(
             partialRaw,
             streamedSpokenCursorRef.current,
@@ -338,51 +260,44 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
           if (!ready) break;
           streamedSpokenCursorRef.current = ready.nextCursor;
           hasQueuedFirstChunkRef.current = true;
-          enqueueSpeechText(ready.chunk, mySession);
+          player.enqueueText(ready.chunk, playerTurnId);
         }
       };
 
       let reply = '';
       try {
         reply = await onSendVoicePromptRef.current(clean, (partialText) => {
-          if (mySession !== speechSessionRef.current || !isOpenRef.current) return;
+          if (mySession !== voiceSessionRef.current || !isOpenRef.current) return;
+          const preview = partialText.replace(/[#*_`>]/g, '').replace(/\s+/g, ' ').trim();
+          if (preview) {
+            setLiveCaption(preview.length > 200 ? `…${preview.slice(-199).trim()}` : preview);
+          }
           flushReadyChunks(partialText);
         });
       } catch {
         reply = '';
       }
 
-      if (mySession !== speechSessionRef.current || !isOpenRef.current) return;
+      if (mySession !== voiceSessionRef.current || !isOpenRef.current) return;
 
-      streamDoneRef.current = true;
-
-      if (autoSpeakRef.current && reply && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      if (autoSpeakRef.current && reply) {
         const remaining = reply.slice(streamedSpokenCursorRef.current).trim();
         if (remaining) {
           streamedSpokenCursorRef.current = reply.length;
-          enqueueSpeechText(remaining, mySession);
-        } else if (inFlightUtterancesRef.current === 0 && ttsQueueRef.current.length === 0) {
-          stopWatchdog();
-          scheduleResumeListening();
+          player.enqueueText(remaining, playerTurnId);
         }
+        player.finishTurn(playerTurnId);
       } else if (!reply) {
-        stopWatchdog();
+        setAudioLevel(0);
         setErrorHint('No response received. Listening again…');
         scheduleResumeListening(1200);
       } else {
-        stopWatchdog();
-        scheduleResumeListening(300);
+        setAudioLevel(0);
+        scheduleResumeListening(250);
       }
     },
-    [enqueueSpeechText, scheduleResumeListening, stopRecognition, stopSpeechOutput, stopWatchdog]
+    [ensurePlayer, scheduleResumeListening, stopRecognition, stopSpeechOutput]
   );
-
-  const getFullLiveTranscript = useCallback(() => {
-    const active = `${sessionFinalRef.current} ${sessionInterimRef.current}`
-      .replace(/\s+/g, ' ')
-      .trim();
-    return mergeTranscriptSegments(committedTextRef.current, active);
-  }, []);
 
   const finalizeAndSubmitListening = useCallback(() => {
     if (hasSubmittedCurrentUtteranceRef.current) return;
@@ -460,20 +375,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       sessionInterimRef.current = interimBuf.replace(/\s+/g, ' ').trim();
 
       const combined = getFullLiveTranscript();
+      setLiveCaption(combined);
 
-      if (silenceTimerRef.current) {
-        clearTimeout(silenceTimerRef.current);
-        silenceTimerRef.current = null;
-      }
-
-      if (combined) {
-        const waitMs = computeAdaptiveSilenceMs(combined);
-        silenceTimerRef.current = setTimeout(() => {
-          if (shouldKeepListeningRef.current) {
-            finalizeAndSubmitListening();
-          }
-        }, waitMs);
-      }
+      resetSilenceTimer(combined, finalizeAndSubmitListening);
     };
 
     recognition.onerror = (event: any) => {
@@ -494,6 +398,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         return;
       }
 
+      // Preserve any in-flight final or interim words across Chrome's automatic session restarts
       const active = `${sessionFinalRef.current} ${sessionInterimRef.current}`
         .replace(/\s+/g, ' ')
         .trim();
@@ -532,7 +437,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         }
       }, delay);
     }
-  }, [clearTimers, finalizeAndSubmitListening, getFullLiveTranscript]);
+  }, [clearTimers, finalizeAndSubmitListening, getFullLiveTranscript, resetSilenceTimer]);
 
   const beginListeningLoop = useCallback(() => {
     if (!isOpenRef.current) return;
@@ -544,6 +449,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     restartAttemptRef.current = 0;
     shouldKeepListeningRef.current = true;
     setErrorHint(null);
+    setLiveCaption('');
     setStatus('listening');
     startRecognitionSession();
   }, [startRecognitionSession, stopSpeechOutput]);
@@ -551,7 +457,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   startSessionFnRef.current = startRecognitionSession;
   beginListeningLoopFnRef.current = beginListeningLoop;
 
-  // Depend ONLY on [isOpen] so parent state updates while streaming NEVER abort the active reply or TTS!
+  // Depend ONLY on [isOpen] so parent state updates while streaming NEVER abort the active reply or AudioWorklet!
   useEffect(() => {
     if (!isOpen) {
       stopRecognition();
@@ -560,26 +466,24 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       return;
     }
 
-    let cleanupVoices: (() => void) | undefined;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const synth = window.speechSynthesis;
-      cachedVoiceRef.current = selectFastestVoice(synth.getVoices());
-      const handleVoicesChanged = () => {
-        cachedVoiceRef.current = selectFastestVoice(synth.getVoices());
-      };
-      synth.addEventListener?.('voiceschanged', handleVoicesChanged);
-      cleanupVoices = () => synth.removeEventListener?.('voiceschanged', handleVoicesChanged);
-    }
-
+    // Warm up AudioContext + AudioWorklet immediately when Voice Mode opens for zero cold-start delay
+    void ensurePlayer().warmup();
     beginListeningLoopFnRef.current?.();
 
     return () => {
-      cleanupVoices?.();
       stopRecognition();
       stopSpeechOutput();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
+
+  // Cleanly dispose AudioContext only when modal unmounts completely
+  useEffect(() => {
+    return () => {
+      playerRef.current?.dispose();
+      playerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -587,23 +491,56 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       if (e.key === 'Escape') {
         stopSpeechOutput();
         stopRecognition();
+        onInterruptRef.current?.();
         onCloseRef.current();
+      } else if (e.key === ' ' && !e.repeat) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+        if (status === 'speaking' || status === 'thinking' || status === 'error') {
+          onInterruptRef.current?.();
+          beginListeningLoop();
+        } else if (status === 'listening' && getFullLiveTranscript()) {
+          finalizeAndSubmitListening();
+        }
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [isOpen, stopRecognition, stopSpeechOutput]);
+  }, [beginListeningLoop, finalizeAndSubmitListening, getFullLiveTranscript, isOpen, status, stopRecognition, stopSpeechOutput]);
 
   if (!isOpen) return null;
 
   const handleOrbTap = () => {
-    if (status === 'speaking' || status === 'error') {
+    // User gesture ensures AudioContext stays unlocked on strict mobile browsers
+    void ensurePlayer().warmup();
+    if (status === 'speaking' || status === 'thinking' || status === 'error') {
+      onInterruptRef.current?.();
       beginListeningLoop();
     } else if (status === 'listening' && getFullLiveTranscript()) {
       finalizeAndSubmitListening();
     }
   };
 
+  const handleCycleSpeed = () => {
+    const idx = SPEED_PRESETS.findIndex((s) => Math.abs(s - localRate) < 0.06);
+    const next = SPEED_PRESETS[(idx + 1) % SPEED_PRESETS.length];
+    setLocalRate(next);
+    voiceRateRef.current = next;
+    playerRef.current?.setPlaybackRate(next);
+    onChangeVoiceRate?.(next);
+  };
+
+  const handleCycleVoice = () => {
+    const idx = GEMINI_VOICE_PRESETS.indexOf(localVoice);
+    const next = GEMINI_VOICE_PRESETS[(idx + 1) % GEMINI_VOICE_PRESETS.length];
+    setLocalVoice(next);
+    localVoiceRef.current = next;
+    playerRef.current?.setVoice(next);
+    onChangeVoiceName?.(next);
+  };
+
+  const currentVoiceMeta = GEMINI_VOICE_META[localVoice];
   const stateLabel =
     status === 'listening'
       ? 'Listening'
@@ -612,6 +549,15 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       : status === 'speaking'
       ? 'Speaking'
       : 'Voice unavailable';
+
+  const orbScale =
+    status === 'speaking'
+      ? 1 + audioLevel * 0.14
+      : status === 'thinking'
+      ? 0.96
+      : status === 'error'
+      ? 0.94
+      : 1;
 
   return (
     <div
@@ -627,68 +573,109 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         </span>
       </div>
 
-      {/* Centerpiece Voice Orb (ChatGPT-style hands-free interface) */}
-      <div className="flex flex-col items-center justify-center gap-6">
+      {/* Centerpiece Audio-Reactive Voice Orb */}
+      <div className="flex flex-col items-center justify-center gap-6 w-full max-w-md">
         <button
           type="button"
           onClick={handleOrbTap}
           aria-label={
-            status === 'speaking'
+            status === 'speaking' || status === 'thinking'
               ? 'Interrupt and listen'
               : status === 'listening'
-              ? 'Listening continuously'
-              : status === 'thinking'
-              ? 'Thinking'
+              ? 'Tap to send or keep speaking'
               : 'Retry microphone'
           }
           className="relative flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-full"
         >
           <span
             aria-hidden="true"
-            className={`absolute w-60 h-60 sm:w-72 sm:h-72 rounded-full transition-all duration-500 ${
+            style={{
+              transform: `scale(${status === 'speaking' ? 1.04 + audioLevel * 0.24 : 1})`,
+            }}
+            className={`absolute w-56 h-56 sm:w-72 sm:h-72 rounded-full transition-transform duration-100 ${
               status === 'listening'
-                ? 'bg-primary/15 scale-100 animate-pulse'
+                ? 'bg-primary/15 animate-pulse'
                 : status === 'speaking'
-                ? 'bg-on-surface/20 scale-110 animate-pulse'
+                ? 'bg-primary/25'
                 : status === 'thinking'
-                ? 'bg-secondary/15 scale-95 animate-pulse'
-                : 'bg-error/10 scale-90'
+                ? 'bg-secondary/15 animate-pulse'
+                : 'bg-error/10'
             }`}
           />
           <span
             aria-hidden="true"
-            className={`relative w-44 h-44 sm:w-52 sm:h-52 rounded-full transition-all duration-300 shadow-2xl ${
+            style={{ transform: `scale(${orbScale})` }}
+            className={`relative w-40 h-40 sm:w-52 sm:h-52 rounded-full transition-transform duration-100 shadow-2xl ${
               status === 'listening'
-                ? 'bg-gradient-to-br from-primary via-primary-container to-secondary scale-100'
+                ? 'bg-gradient-to-br from-primary via-primary-container to-secondary'
                 : status === 'speaking'
-                ? 'bg-gradient-to-tr from-on-surface via-primary to-secondary scale-105 animate-pulse'
+                ? 'bg-gradient-to-tr from-on-surface via-primary to-secondary'
                 : status === 'thinking'
-                ? 'bg-gradient-to-br from-secondary/80 via-primary-container to-surface-container-highest scale-95 animate-pulse'
-                : 'bg-surface-container-high border border-error/40 scale-95'
+                ? 'bg-gradient-to-br from-secondary/80 via-primary-container to-surface-container-highest animate-pulse'
+                : 'bg-surface-container-high border border-error/40'
             }`}
           />
         </button>
 
-        {errorHint && (
-          <p className="font-body text-xs text-on-surface-variant text-center">{errorHint}</p>
-        )}
+        <div className="min-h-14 w-full flex flex-col items-center justify-center px-2">
+          {errorHint ? (
+            <p className="font-body text-xs text-on-surface-variant text-center">{errorHint}</p>
+          ) : liveCaption ? (
+            <p className="font-body text-sm text-on-surface/90 text-center leading-relaxed line-clamp-3">
+              {liveCaption}
+            </p>
+          ) : (
+            <p className="font-body text-xs text-on-surface-variant/70 text-center">
+              {status === 'listening'
+                ? 'Speak anytime — tap orb to send'
+                : status === 'thinking'
+                ? 'Tap orb to interrupt'
+                : 'Tap orb to interrupt and speak'}
+            </p>
+          )}
+        </div>
       </div>
 
-      {/* Single bottom close button */}
-      <button
-        type="button"
-        onClick={() => {
-          stopSpeechOutput();
-          stopRecognition();
-          onCloseRef.current();
-        }}
-        aria-label="Close voice mode"
-        className="w-14 h-14 rounded-full bg-surface-container-high border border-outline-variant text-on-surface hover:bg-error-container hover:text-error hover:border-error/40 transition-colors flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-      >
-        <span className="material-symbols-outlined text-2xl" aria-hidden="true">
-          close
-        </span>
-      </button>
+      {/* Bottom controls: voice selector, speech speed toggle, and close */}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={handleCycleVoice}
+          aria-label={`Voice ${localVoice} (${currentVoiceMeta.gender}, ${currentVoiceMeta.tone}), tap to switch`}
+          className="h-14 px-4 rounded-full bg-surface-container-high border border-outline-variant text-on-surface hover:bg-surface-container-highest transition-colors font-label text-xs flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <span className="material-symbols-outlined text-base" aria-hidden="true">
+            graphic_eq
+          </span>
+          <span>{localVoice}</span>
+          <span className="text-on-surface-variant font-mono text-[10px]">
+            {currentVoiceMeta.shortTag}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={handleCycleSpeed}
+          aria-label={`Speech speed ${Number(localRate.toFixed(2))}x, tap to change`}
+          className="h-14 min-w-16 px-4 rounded-full bg-surface-container-high border border-outline-variant text-on-surface hover:bg-surface-container-highest transition-colors font-mono text-xs tabular-nums flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          {Number(localRate.toFixed(2))}x
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            stopSpeechOutput();
+            stopRecognition();
+            onInterruptRef.current?.();
+            onCloseRef.current();
+          }}
+          aria-label="Close voice mode"
+          className="w-14 h-14 rounded-full bg-surface-container-high border border-outline-variant text-on-surface hover:bg-error-container hover:text-error hover:border-error/40 transition-colors flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <span className="material-symbols-outlined text-2xl" aria-hidden="true">
+            close
+          </span>
+        </button>
+      </div>
     </div>
   );
 };

@@ -4,12 +4,13 @@
  * are deterministic and unit-testable.
  */
 
-export const MIN_SILENCE_MS = 1550;
-export const DEFAULT_SILENCE_MS = 2400;
-export const CONTINUATION_SILENCE_MS = 3200;
-export const MAX_TTS_CHUNK_CHARS = 180;
-export const FIRST_CLAUSE_MIN_CHARS = 38;
-export const NEXT_SENTENCE_MIN_CHARS = 14;
+export const MIN_SILENCE_MS = 520;
+export const DEFAULT_SILENCE_MS = 880;
+export const CONTINUATION_SILENCE_MS = 1500;
+export const SHORT_QUESTION_SILENCE_MS = 620;
+export const MAX_TTS_CHUNK_CHARS = 220;
+export const FIRST_CLAUSE_MIN_CHARS = 16;
+export const NEXT_SENTENCE_MIN_CHARS = 12;
 
 /** Words that strongly suggest the speaker paused mid-thought rather than finishing. */
 const TRAILING_CONTINUATION_RE =
@@ -38,9 +39,10 @@ export function sanitizeTextForSpeech(raw: string): string {
 
 /**
  * Computes an adaptive silence timeout after the speaker's latest recognized words:
- * - Short/snappy (1.55s) for clearly finished questions or statements with terminal punctuation.
- * - Extended (3.2s) when trailing off on a conjunction/filler/preposition so mid-sentence pauses never cut off.
- * - Balanced default (2.4s) otherwise.
+ * - Short/snappy (0.75s) for clearly finished questions or statements with terminal punctuation.
+ * - Quick (0.85s) for short direct questions.
+ * - Extended (2.1s) when trailing off on a conjunction/filler/preposition so mid-sentence pauses never cut off.
+ * - Balanced default (1.25s) otherwise.
  */
 export function computeAdaptiveSilenceMs(transcript: string): number {
   const clean = transcript.trim();
@@ -56,8 +58,8 @@ export function computeAdaptiveSilenceMs(transcript: string): number {
     return MIN_SILENCE_MS;
   }
 
-  if (wordCount <= 6 && /^(?:what|who|when|where|why|how|is|are|can|could|do|does|tell|show)\b/i.test(clean)) {
-    return 1850;
+  if (wordCount <= 6 && /^(?:what|who|when|where|why|how|is|are|can|could|do|does|tell|show|search|find|check)\b/i.test(clean)) {
+    return SHORT_QUESTION_SILENCE_MS;
   }
 
   return DEFAULT_SILENCE_MS;
@@ -144,7 +146,7 @@ export function extractReadySpeechChunk(
     if (ABBREVIATION_END_RE.test(candidate)) {
       continue;
     }
-    const minChars = isFirstChunk ? 10 : NEXT_SENTENCE_MIN_CHARS;
+    const minChars = isFirstChunk ? 6 : NEXT_SENTENCE_MIN_CHARS;
     if (candidate.trim().length >= minChars || candidate.includes('\n')) {
       return { chunk: candidate, nextCursor: spokenCursor + endIdx };
     }
@@ -211,41 +213,107 @@ export function splitIntoSpeakableChunks(raw: string): string[] {
   return chunks;
 }
 
+const FEMALE_VOICE_RE =
+  /\b(?:female|woman|samantha|karen|serena|aria|zira|victoria|moira|tessa|fiona|ava|allison|susan|veena|heera|shruti|neerja|jenny|michelle|emma|sonia|libby|natasha|sara|maya|nora|kathy|melinda|hazel|kate|catherine|joanna|ivy|salli|kendra|kimberly|raveena|aditi|lekha|kalpana|priya|ananya|sangeeta|swara|kavya|meera|martha|stephanie|claire|emily|jessica|hannah|ashley|nicole|google\s+us\s+english(?!\s+male)|google\s+uk\s+english\s+female|en-in-x-enc|en-in-x-ene|en-us-x-sfg|en-us-x-tpf|en-us-x-iob|en-us-x-iog|en-gb-x-gba|en-gb-x-gbc)\b/i;
+
+const MALE_VOICE_RE =
+  /\b(?:male|man|daniel|aaron|alex|david|mark|fred|arthur|oliver|george|james|ryan|guy|christopher|eric|andrew|brian|steffan|matthew|joey|justin|rishi|prabhat|mohan|ravi|suresh|arjun|vikram|liam|noah|lucas|henry|thomas|edward|google\s+uk\s+english\s+male|google\s+us\s+english\s+male|en-in-x-end|en-in-x-ene-male|en-us-x-iom|en-us-x-iol|en-gb-x-rjs)\b/i;
+
+export interface VoiceSelectionOptions {
+  preferredGender?: 'female' | 'male';
+  lang?: string;
+}
+
+export interface VoiceMatchResult<T> {
+  voice: T | null;
+  genderConfirmed: boolean;
+}
+
 /**
- * Ranks available SpeechSynthesisVoice objects to prefer fast local natural English voices
- * over slower remote cloud synthesis voices.
+ * Ranks available SpeechSynthesisVoice objects to prefer fast local natural voices
+ * matching the requested language and gender. Strictly rejects opposite-gender voices
+ * so female presets like Kore never fall back to a male voice (e.g. David/Daniel/Rishi).
  */
-export function scoreSpeechVoice(voice: {
-  name: string;
-  lang: string;
-  localService: boolean;
-  default?: boolean;
-}): number {
+export function scoreSpeechVoice(
+  voice: {
+    name: string;
+    lang: string;
+    localService: boolean;
+    default?: boolean;
+  },
+  options: VoiceSelectionOptions = {}
+): number {
   const lang = (voice.lang || '').toLowerCase();
   const name = (voice.name || '').toLowerCase();
-  if (!lang.startsWith('en')) return -10;
+  const wantLang = (options.lang || 'en').toLowerCase();
+  const isTeluguWanted = wantLang.startsWith('te');
+
+  if (isTeluguWanted) {
+    if (!lang.startsWith('te') && !lang.startsWith('en-in')) return -1000;
+  } else if (!lang.startsWith('en')) {
+    return -1000;
+  }
+
+  const isFemale = FEMALE_VOICE_RE.test(name);
+  const isMale = MALE_VOICE_RE.test(name) && !/female/i.test(name);
+
+  // Never allow an explicit opposite-gender voice to win just because localService/default boosted it
+  if (options.preferredGender === 'female' && isMale && !isFemale) {
+    return -1000;
+  }
+  if (options.preferredGender === 'male' && isFemale && !isMale) {
+    return -1000;
+  }
 
   let score = 0;
-  if (voice.localService) score += 50; // Zero network round-trip latency
-  if (lang === 'en-us') score += 15;
-  else if (lang.startsWith('en-gb') || lang.startsWith('en-au') || lang.startsWith('en-in')) score += 10;
-  if (voice.default) score += 5;
-  if (/natural|neural|samantha|daniel|aaron|aria|serena|alex|karen/.test(name)) score += 12;
-  if (/novelty|whisper|trinoids|zarvox|boing|albert|bubbles/.test(name)) score -= 40;
+  if (isTeluguWanted && lang.startsWith('te')) score += 60;
+  if (voice.localService) score += 35; // Zero network round-trip latency
+  if (lang === 'en-us') score += 12;
+  else if (lang.startsWith('en-gb') || lang.startsWith('en-au') || lang.startsWith('en-in')) score += 9;
+  if (voice.default) score += 4;
+  if (/natural|neural|online/.test(name)) score += 10;
+
+  if (options.preferredGender === 'female' && isFemale) {
+    score += 120;
+  } else if (options.preferredGender === 'male' && isMale) {
+    score += 120;
+  } else if (isFemale || isMale) {
+    score += 10;
+  }
+
+  if (/novelty|whisper|trinoids|zarvox|boing|albert|bubbles|espeak/.test(name)) score -= 60;
   return score;
 }
 
-export function selectFastestVoice<
+export function selectBestVoiceMatch<
   T extends { name: string; lang: string; localService: boolean; default?: boolean },
->(voices: readonly T[]): T | null {
+>(voices: readonly T[], options: VoiceSelectionOptions = {}): VoiceMatchResult<T> {
   let best: T | null = null;
-  let bestScore = -1;
+  let bestScore = -Infinity;
   for (const voice of voices) {
-    const score = scoreSpeechVoice(voice);
+    const score = scoreSpeechVoice(voice, options);
     if (score > bestScore) {
       bestScore = score;
       best = voice;
     }
   }
-  return best;
+  if (!best || bestScore <= -40) {
+    return { voice: null, genderConfirmed: false };
+  }
+  const name = (best.name || '').toLowerCase();
+  const isFemale = FEMALE_VOICE_RE.test(name);
+  const isMale = MALE_VOICE_RE.test(name) && !/female/i.test(name);
+  const genderConfirmed =
+    options.preferredGender === 'female'
+      ? isFemale
+      : options.preferredGender === 'male'
+      ? isMale
+      : isFemale || isMale;
+  return { voice: best, genderConfirmed };
+}
+
+export function selectFastestVoice<
+  T extends { name: string; lang: string; localService: boolean; default?: boolean },
+>(voices: readonly T[], options: VoiceSelectionOptions = {}): T | null {
+  return selectBestVoiceMatch(voices, options).voice;
 }

@@ -423,4 +423,43 @@ describe('TokenManager & Provider Usage Accounting', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('prevents key collisions across userId and requestId delimiters and expires stale reservations', async () => {
+    const tm = new TokenManager({
+      ledgerFilePath: null,
+      config: { monthlyAllowance: 10_000, dailyLimit: 5_000, warningThresholdPct: 80 },
+    });
+
+    const r1 = await tm.reserve({
+      userId: 'a::b',
+      requestId: 'c',
+      endpoint: 'chat',
+      model: 'gemini-3.5-flash-lite',
+      estimatedTokens: 200,
+    });
+    const r2 = await tm.reserve({
+      userId: 'a',
+      requestId: 'b::c',
+      endpoint: 'chat',
+      model: 'gemini-3.5-flash-lite',
+      estimatedTokens: 200,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+
+    const t0 = Date.now();
+    await tm.reserve({
+      userId: 'uid-stale',
+      requestId: 'req-stale-1',
+      endpoint: 'chat',
+      model: 'gemini-3.5-flash-lite',
+      estimatedTokens: 500,
+      nowMs: t0,
+    });
+    const locked = await tm.getUsageSnapshot('uid-stale', t0 + 1_000);
+    assert.equal(locked.reservedTokens, 500);
+
+    const expired = await tm.getUsageSnapshot('uid-stale', t0 + 6 * 60_000);
+    assert.equal(expired.reservedTokens, 0);
+  });
 });

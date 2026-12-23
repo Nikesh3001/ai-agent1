@@ -9,7 +9,9 @@ import {
   mergeTranscriptSegments,
   MIN_SILENCE_MS,
   sanitizeTextForSpeech,
+  selectBestVoiceMatch,
   selectFastestVoice,
+  SHORT_QUESTION_SILENCE_MS,
   splitIntoSpeakableChunks,
 } from './voicePipeline.ts';
 
@@ -19,7 +21,8 @@ test('adaptive silence timing extends mid-sentence pauses and shortens finished 
   assert.equal(computeAdaptiveSilenceMs('I wanted to ask about the server and'), CONTINUATION_SILENCE_MS);
   assert.equal(computeAdaptiveSilenceMs('Wait let me think because'), CONTINUATION_SILENCE_MS);
   assert.equal(computeAdaptiveSilenceMs('Please explain distributed caching in Redis'), DEFAULT_SILENCE_MS);
-  assert.equal(computeAdaptiveSilenceMs('What is React'), 1850);
+  assert.equal(computeAdaptiveSilenceMs('What is React'), SHORT_QUESTION_SILENCE_MS);
+  assert.equal(computeAdaptiveSilenceMs('Search for Nikesh Reddy'), SHORT_QUESTION_SILENCE_MS);
 });
 
 test('mergeTranscriptSegments prevents duplicate words across browser auto-restarts', () => {
@@ -82,13 +85,48 @@ test('sanitizeTextForSpeech and splitIntoSpeakableChunks strip noise and bound c
   }
 });
 
-test('selectFastestVoice prefers local natural English voice over remote cloud voice', () => {
+test('selectFastestVoice prefers local natural voice matching requested gender and language', () => {
   const voices = [
-    { name: 'Google US English', lang: 'en-US', localService: false, default: true },
+    { name: 'Google UK English Male', lang: 'en-GB', localService: false, default: true },
+    { name: 'Daniel', lang: 'en-GB', localService: true, default: false },
     { name: 'Samantha', lang: 'en-US', localService: true, default: false },
+    { name: 'Shruti', lang: 'te-IN', localService: true, default: false },
     { name: 'Zarvox', lang: 'en-US', localService: true, default: false },
     { name: 'Amelie', lang: 'fr-FR', localService: true, default: false },
   ];
-  const picked = selectFastestVoice(voices);
-  assert.equal(picked?.name, 'Samantha');
+  assert.equal(selectFastestVoice(voices, { preferredGender: 'female' })?.name, 'Samantha');
+  assert.equal(selectFastestVoice(voices, { preferredGender: 'male' })?.name, 'Daniel');
+  assert.equal(selectFastestVoice(voices, { preferredGender: 'female', lang: 'te-IN' })?.name, 'Shruti');
+});
+
+test('selectBestVoiceMatch strictly rejects opposite-gender default local voices', () => {
+  const maleOnlyVoices = [
+    { name: 'Microsoft David Desktop - English (United States)', lang: 'en-US', localService: true, default: true },
+    { name: 'Daniel', lang: 'en-GB', localService: true, default: false },
+    { name: 'Rishi', lang: 'en-IN', localService: true, default: false },
+  ];
+  const femaleAttempt = selectBestVoiceMatch(maleOnlyVoices, { preferredGender: 'female', lang: 'en-US' });
+  assert.equal(femaleAttempt.voice, null);
+  assert.equal(femaleAttempt.genderConfirmed, false);
+
+  const femaleOnlyVoices = [
+    { name: 'Microsoft Zira Desktop - English (United States)', lang: 'en-US', localService: true, default: true },
+    { name: 'Samantha', lang: 'en-US', localService: true, default: false },
+  ];
+  const maleAttempt = selectBestVoiceMatch(femaleOnlyVoices, { preferredGender: 'male', lang: 'en-US' });
+  assert.equal(maleAttempt.voice, null);
+  assert.equal(maleAttempt.genderConfirmed, false);
+
+  const unknownOnly = [{ name: 'English Default', lang: 'en-US', localService: true, default: true }];
+  const neutralAttempt = selectBestVoiceMatch(unknownOnly, { preferredGender: 'female', lang: 'en-US' });
+  assert.equal(neutralAttempt.voice?.name, 'English Default');
+  assert.equal(neutralAttempt.genderConfirmed, false);
+
+  const withGoogleFemale = [
+    { name: 'Microsoft David Desktop - English (United States)', lang: 'en-US', localService: true, default: true },
+    { name: 'Google US English', lang: 'en-US', localService: false, default: false },
+  ];
+  const koreMatch = selectBestVoiceMatch(withGoogleFemale, { preferredGender: 'female', lang: 'en-US' });
+  assert.equal(koreMatch.voice?.name, 'Google US English');
+  assert.equal(koreMatch.genderConfirmed, true);
 });

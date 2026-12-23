@@ -121,17 +121,19 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
         abortControllerRef.current = controller;
         const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
         if (epoch !== runEpochRef.current || stoppedRef.current || pausedRef.current) return;
+        const reqId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `step-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const res = await fetch('/api/agent/step', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          headers: { 'Content-Type': 'application/json', 'x-request-id': reqId, ...authHeaders },
           signal: controller.signal,
           body: JSON.stringify({
+            requestId: reqId,
             goal: workingRun.goal,
             step: { title: step.title, description: step.description, tool: step.tool },
             priorOutputs,
           }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (data?.usage && onUsageUpdate) {
           onUsageUpdate(data.usage as TokenUsageSnapshot);
         }
@@ -210,13 +212,14 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
       abortControllerRef.current = controller;
       const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
       if (epoch !== runEpochRef.current) return;
+      const reqId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const res = await fetch('/api/agent/plan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        headers: { 'Content-Type': 'application/json', 'x-request-id': reqId, ...authHeaders },
         signal: controller.signal,
-        body: JSON.stringify({ goal }),
+        body: JSON.stringify({ requestId: reqId, goal }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (data?.usage && onUsageUpdate) {
         onUsageUpdate(data.usage as TokenUsageSnapshot);
       }

@@ -4,7 +4,7 @@ import path from 'path';
 
 export type UsageSource = 'provider' | 'estimated';
 export type UsageStatus = 'completed' | 'failed' | 'interrupted';
-export type UsageEndpoint = 'chat' | 'verify' | 'agent_plan' | 'agent_step' | 'title';
+export type UsageEndpoint = 'chat' | 'verify' | 'agent_plan' | 'agent_step' | 'title' | 'voice_tts';
 export type LimitScope = 'daily' | 'monthly';
 
 export interface TokenConfig {
@@ -552,10 +552,16 @@ export class TokenManager {
       });
   }
 
-  private getReservedTotal(userId: string, windows: ResetWindows): number {
+  private getReservedTotal(userId: string, windows: ResetWindows, nowMs = Date.now()): number {
+    const MAX_RESERVATION_AGE_MS = 5 * 60_000;
     let total = 0;
-    for (const res of this.reservations.values()) {
+    for (const [key, res] of this.reservations.entries()) {
       if (res.userId !== userId) continue;
+      const createdMs = Date.parse(res.createdAt);
+      if (Number.isFinite(createdMs) && nowMs - createdMs > MAX_RESERVATION_AGE_MS) {
+        this.reservations.delete(key);
+        continue;
+      }
       if (res.dayKey !== windows.dayKey && res.monthKey !== windows.monthKey) continue;
       total += res.amount;
     }
@@ -589,7 +595,7 @@ export class TokenManager {
   }
 
   private reqKey(userId: string, requestId: string): string {
-    return `${sanitizeUserId(userId)}::${sanitizeRequestId(requestId)}`;
+    return JSON.stringify([sanitizeUserId(userId), sanitizeRequestId(requestId)]);
   }
 
   private loadFromDisk(): void {
@@ -633,8 +639,8 @@ export class TokenManager {
         accounts: Object.fromEntries(this.accounts.entries()),
         finalizedRequestIds: Object.fromEntries(this.finalizedByRequest.entries()),
       };
-      const tmpPath = `${this.ledgerFilePath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+      const tmpPath = `${this.ledgerFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, this.ledgerFilePath);
     } catch (err) {
       console.error('[NEXUS TokenManager] Failed to persist ledger:', err instanceof Error ? err.message : String(err));
@@ -651,7 +657,7 @@ export class TokenManager {
         account.updatedAt = new Date(nowMs).toISOString();
         this.persistToDisk();
       }
-      const reserved = this.getReservedTotal(safeUid, windows);
+      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
       return buildUsageSnapshot(account, this.config, reserved, nowMs);
     });
   }
@@ -667,7 +673,7 @@ export class TokenManager {
 
       const existingReservation = this.reservations.get(key);
       if (existingReservation) {
-        const reserved = this.getReservedTotal(safeUid, windows);
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
           ok: false,
           requestId: safeReqId,
@@ -678,7 +684,7 @@ export class TokenManager {
       }
 
       if (this.finalizedByRequest.has(key)) {
-        const reserved = this.getReservedTotal(safeUid, windows);
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
           ok: false,
           requestId: safeReqId,
@@ -689,7 +695,7 @@ export class TokenManager {
       }
 
       const requestedReserve = Math.max(1, Math.floor(params.estimatedTokens));
-      const currentlyReserved = this.getReservedTotal(safeUid, windows);
+      const currentlyReserved = this.getReservedTotal(safeUid, windows, nowMs);
       const remainingMonthly = Math.max(0, this.config.monthlyAllowance - account.usedMonthly - currentlyReserved);
       const remainingDaily = Math.max(0, this.config.dailyLimit - account.usedDaily - currentlyReserved);
 
@@ -753,7 +759,7 @@ export class TokenManager {
 
       const priorTx = this.finalizedByRequest.get(key);
       if (priorTx) {
-        const reserved = this.getReservedTotal(safeUid, windows);
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
           duplicate: true,
           transaction: priorTx,
@@ -806,7 +812,7 @@ export class TokenManager {
       this.pushTransaction(account, tx);
       this.persistToDisk();
 
-      const reserved = this.getReservedTotal(safeUid, windows);
+      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
       return {
         duplicate: false,
         transaction: tx,
@@ -826,7 +832,7 @@ export class TokenManager {
 
       const priorTx = this.finalizedByRequest.get(key);
       if (priorTx) {
-        const reserved = this.getReservedTotal(safeUid, windows);
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
           duplicate: true,
           transaction: priorTx,
@@ -861,7 +867,7 @@ export class TokenManager {
       this.pushTransaction(account, tx);
       this.persistToDisk();
 
-      const reserved = this.getReservedTotal(safeUid, windows);
+      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
       return {
         duplicate: false,
         transaction: tx,

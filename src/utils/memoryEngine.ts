@@ -73,11 +73,14 @@ export async function generateMemoryEmbedding(
   text: string,
   extraHeaders?: Record<string, string>
 ): Promise<number[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const res = await fetch('/api/memory/embed', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
       body: JSON.stringify({ texts: [text.slice(0, 4000)] }),
+      signal: controller.signal,
     });
     if (res.ok) {
       const data = await res.json();
@@ -87,6 +90,8 @@ export async function generateMemoryEmbedding(
     }
   } catch {
     // Fallback to deterministic local vector
+  } finally {
+    clearTimeout(timer);
   }
   return computeLocalVector(text);
 }

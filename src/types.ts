@@ -33,6 +33,8 @@ export type CitationSourceType =
   | 'government'
   | 'academic'
   | 'encyclopedia'
+  | 'news'
+  | 'open_source'
   | 'web';
 
 export interface CitationSource {
@@ -43,6 +45,7 @@ export interface CitationSource {
   date?: string;
   snippet?: string;
   relevanceScore?: number;
+  pageRead?: boolean;
 }
 
 export interface VerificationReport {
@@ -316,7 +319,7 @@ export interface SecurityBenchmarkReport {
 
 export type TokenUsageSource = 'provider' | 'estimated';
 export type TokenUsageStatus = 'completed' | 'failed' | 'interrupted';
-export type TokenUsageEndpoint = 'chat' | 'verify' | 'agent_plan' | 'agent_step' | 'title';
+export type TokenUsageEndpoint = 'chat' | 'verify' | 'agent_plan' | 'agent_step' | 'title' | 'voice_tts';
 export type TokenLimitScope = 'daily' | 'monthly';
 
 export interface MessageTokenUsage {

@@ -235,6 +235,6 @@ export const DEFAULT_SETTINGS: UserSettings = {
   memoryEnabled: true,
   autoSaveFacts: true,
   voiceAutoSpeak: true,
-  voiceRate: 1.0,
-  voiceName: '',
+  voiceRate: 1.12,
+  voiceName: 'Zephyr',
 };

@@ -46,6 +46,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
   const [editDraft, setEditDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedMemoryId, setSavedMemoryId] = useState<string | null>(null);
+  const [savedSourceKeys, setSavedSourceKeys] = useState<Record<string, boolean>>({});
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [feedbackNoteFor, setFeedbackNoteFor] = useState<string | null>(null);
   const [feedbackDraft, setFeedbackDraft] = useState('');
@@ -64,10 +65,38 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
         .replace(/[#*`>]/g, '')
         .trim()
         .slice(0, 60) || 'Saved conversation insight';
-    const cleanContent = msg.content.replace(/```[\s\S]*?```/g, '[code snippet]').trim().slice(0, 600);
-    await onSaveToMemory(cleanTitle, cleanContent);
+    const baseContent = msg.content.replace(/```[\s\S]*?```/g, '[code snippet]').trim().slice(0, 500);
+    const primarySource = msg.citations?.[0];
+    const sourceLine =
+      primarySource && toSafeHttpUrl(primarySource.url)
+        ? `\nSource: ${primarySource.publisher || primarySource.title || 'Public source'}${primarySource.date ? ` (${primarySource.date})` : ''} — ${primarySource.url}`
+        : '';
+    await onSaveToMemory(cleanTitle, `${baseContent}${sourceLine}`.slice(0, 750));
     setSavedMemoryId(msg.id);
     setTimeout(() => setSavedMemoryId((curr) => (curr === msg.id ? null : curr)), 2200);
+  };
+
+  const triggerSaveSource = async (msgId: string, src: { url: string; title?: string; publisher?: string; date?: string; snippet?: string }, idx: number) => {
+    if (!onSaveToMemory) return;
+    const safeUrl = toSafeHttpUrl(src.url);
+    if (!safeUrl) return;
+    const key = `${msgId}_${idx}`;
+    const title = (src.title || src.publisher || 'Saved public source').trim().slice(0, 60);
+    const meta = [src.publisher, src.date].filter(Boolean).join(' · ');
+    const snippet = (src.snippet || '').trim().slice(0, 320);
+    const content = [snippet, meta ? `Source: ${meta}` : '', `URL: ${safeUrl}`]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 700);
+    await onSaveToMemory(title, content);
+    setSavedSourceKeys((prev) => ({ ...prev, [key]: true }));
+    setTimeout(() => {
+      setSavedSourceKeys((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }, 2600);
   };
 
   const userTextSizeClass =
@@ -462,11 +491,11 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
 
               {/* Grounded Public Record & Web Citations */}
               {msg.citations && msg.citations.length > 0 && (
-                <div className="pt-1 flex flex-col gap-2">
-                  <span className="font-label text-xs font-medium text-on-surface-variant">
+                <div className="pt-2 border-t border-outline-variant/60 flex flex-col gap-1.5">
+                  <span className="font-label text-xs font-medium text-on-surface-variant tabular-nums">
                     Sources ({msg.citations.length})
                   </span>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-col divide-y divide-outline-variant/40">
                     {msg.citations.map((src, idx) => {
                       const safeHref = toSafeHttpUrl(src.url);
                       if (!safeHref) return null;
@@ -476,51 +505,62 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                       } catch {
                         // fallback
                       }
-                      const iconName =
-                        src.sourceType === 'government'
-                          ? 'account_balance'
-                          : src.sourceType === 'public_record'
-                          ? 'description'
-                          : src.sourceType === 'academic'
-                          ? 'school'
-                          : src.sourceType === 'encyclopedia'
-                          ? 'menu_book'
-                          : 'public';
                       const typeLabel =
                         src.sourceType === 'government'
-                          ? 'Gov'
+                          ? 'Government'
                           : src.sourceType === 'public_record'
-                          ? 'Public'
+                          ? 'Public record'
                           : src.sourceType === 'academic'
                           ? 'Paper'
                           : src.sourceType === 'encyclopedia'
-                          ? 'Ref'
-                          : '';
-                      const tooltipParts = [
-                        src.title || domain,
-                        src.publisher ? `${src.publisher}${src.date ? ` (${src.date})` : ''}` : src.date,
-                        typeof src.relevanceScore === 'number' ? `Relevance: ${src.relevanceScore}/100` : '',
-                        src.snippet,
+                          ? 'Reference'
+                          : src.sourceType === 'news'
+                          ? 'News'
+                          : src.sourceType === 'open_source'
+                          ? 'Open source'
+                          : 'Web';
+                      const metaParts = [
+                        src.publisher || domain,
+                        typeLabel,
+                        src.date || '',
+                        src.pageRead ? 'Page read' : '',
                       ].filter(Boolean);
+                      const sourceSaveKey = `${msg.id}_${idx}`;
+                      const isSourceSaved = Boolean(savedSourceKeys[sourceSaveKey]);
                       return (
-                        <a
+                        <div
                           key={idx}
-                          href={safeHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title={tooltipParts.join('\n')}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant hover:bg-surface-container-high hover:border-outline text-xs text-on-surface transition-colors max-w-[280px]"
+                          className="py-1.5 flex items-center justify-between gap-3 text-xs"
                         >
-                          <span className="material-symbols-outlined text-sm text-secondary shrink-0" aria-hidden="true">
-                            {iconName}
-                          </span>
-                          <span className="truncate">{src.title || domain}</span>
-                          {typeLabel && (
-                            <span className="text-[10px] uppercase tracking-wide text-on-surface-variant shrink-0">
-                              {typeLabel}
-                            </span>
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={src.snippet || src.title || domain}
+                            className="min-w-0 flex-1 group"
+                          >
+                            <div className="text-on-surface font-medium truncate group-hover:text-primary transition-colors">
+                              {src.title || domain}
+                            </div>
+                            <div className="text-[11px] text-on-surface-variant truncate tabular-nums">
+                              {metaParts.join(' · ')}
+                            </div>
+                          </a>
+                          {onSaveToMemory && (
+                            <button
+                              type="button"
+                              onClick={() => triggerSaveSource(msg.id, src, idx)}
+                              aria-label={`Save finding from ${src.publisher || domain} to Memory`}
+                              className={`shrink-0 whitespace-nowrap px-2 py-1 text-[11px] font-medium transition-colors rounded ${
+                                isSourceSaved
+                                  ? 'text-success'
+                                  : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high'
+                              }`}
+                            >
+                              {isSourceSaved ? 'Saved' : 'Save'}
+                            </button>
                           )}
-                        </a>
+                        </div>
                       );
                     })}
                   </div>

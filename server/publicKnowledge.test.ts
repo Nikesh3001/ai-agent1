@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildBroadenedQuery,
+  buildParallelSubQueries,
+  extractExplicitHttpsUrls,
   extractPublicSearchQuery,
+  extractReadableTextFromHtml,
   formatPublicKnowledgeContext,
   mergeCitations,
+  parseArxivAtom,
+  parseBingNewsRss,
+  parseGoogleNewsRss,
   rankAndDeduplicateRecords,
   selectPublicSources,
   shouldSearchPublicData,
@@ -44,6 +51,34 @@ test('shouldSearchPublicData auto-enables search for public data and research qu
   assert.equal(shouldSearchPublicData('google OpenAI Codex', null, 'balanced', false), true);
   assert.equal(shouldSearchPublicData('find information on Nikola Tesla', null, 'balanced', false), true);
   assert.equal(shouldSearchPublicData('search for bugs in my code', null, 'balanced', false), false);
+  assert.equal(
+    shouldSearchPublicData('search for siva naga nikesh reddy sanagala', 'Voice Mode', 'balanced', false),
+    true
+  );
+  assert.equal(
+    shouldSearchPublicData('who is Ada Lovelace', 'Voice Mode', 'balanced', false),
+    true
+  );
+  assert.equal(
+    shouldSearchPublicData('latest news on Artemis mission', 'Voice Mode', 'balanced', false),
+    true
+  );
+  assert.equal(
+    shouldSearchPublicData('who is this account I am', 'Voice Mode', 'balanced', false),
+    false
+  );
+  assert.equal(
+    shouldSearchPublicData('what are your technology', 'Voice Mode', 'balanced', false),
+    false
+  );
+  assert.equal(
+    shouldSearchPublicData('who is your creator', 'Voice Mode', 'balanced', false),
+    false
+  );
+  assert.equal(
+    shouldSearchPublicData('okay tell me what is the day in India and time', 'Voice Mode', 'balanced', false),
+    false
+  );
 });
 
 test('extractPublicSearchQuery removes conversational filler while keeping subject keywords', () => {
@@ -199,3 +234,169 @@ test('mergeCitations deduplicates canonical URLs, enriches metadata, and rejects
   assert.equal(merged[0].relevanceScore, 91);
   assert.equal(merged[1].sourceType, 'government');
 });
+
+test('selectPublicSources routes open-source models, news, and developer queries to live sources', () => {
+  const oss = selectPublicSources('best open source LLM model hugging face dataset');
+  assert.ok(oss.includes('huggingface_models'));
+  assert.ok(oss.includes('huggingface_datasets'));
+  assert.ok(oss.includes('github_repos'));
+  assert.ok(oss.includes('gitlab_repos'));
+  assert.ok(oss.includes('arxiv'));
+  assert.ok(oss.includes('bing_news'));
+  assert.ok(oss.includes('google_news'));
+
+  const news = selectPublicSources('latest news on Artemis moon launch 2026');
+  assert.ok(news.includes('google_news'));
+  assert.ok(news.includes('bing_news'));
+  assert.ok(news.includes('hacker_news'));
+
+  const dev = selectPublicSources('react express npm package error handling');
+  assert.ok(dev.includes('stackoverflow'));
+  assert.ok(dev.includes('npm'));
+  assert.ok(dev.includes('github_repos'));
+  assert.ok(dev.includes('gitlab_repos'));
+
+  const rust = selectPublicSources('rust tokio async crate benchmark');
+  assert.ok(rust.includes('crates_io'));
+
+  const docker = selectPublicSources('self-hosted ollama docker container image');
+  assert.ok(docker.includes('docker_hub'));
+});
+
+test('buildBroadenedQuery strips filler/year/modifiers and relaxes overly long phrases', () => {
+  assert.equal(buildBroadenedQuery('best latest Llama 3.3 open source model 2026'), 'Llama 3.3 open');
+  assert.equal(buildBroadenedQuery('NASA Artemis mission launch status'), 'NASA Artemis mission');
+  assert.equal(buildBroadenedQuery('Mars'), null);
+});
+
+test('extractReadableTextFromHtml removes scripts/styles/nav and redacts secrets', () => {
+  const html = `
+    <html>
+      <head><style>body { color: red; }</style></head>
+      <body>
+        <nav>Home About Contact Skip</nav>
+        <script>window.secret = "bad";</script>
+        <article>
+          <h1>Open Research Summary</h1>
+          <p>NASA published new Artemis mission orbital telemetry results for 2026 public review.</p>
+          <p>Contact token leaked: sk-proj-1234567890abcdefghijklmnop1234</p>
+        </article>
+        <footer>Copyright 2026 Example Site</footer>
+      </body>
+    </html>
+  `;
+  const text = extractReadableTextFromHtml(html, 500);
+  assert.match(text, /Artemis mission orbital telemetry/);
+  assert.doesNotMatch(text, /window\.secret/);
+  assert.doesNotMatch(text, /Home About Contact/);
+  assert.doesNotMatch(text, /Copyright 2026/);
+  assert.doesNotMatch(text, /sk-proj-1234567890/);
+});
+
+test('extractExplicitHttpsUrls allows public HTTPS URLs and blocks HTTP or loopback targets', () => {
+  const urls = extractExplicitHttpsUrls(
+    'Compare https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct, http://insecure.example/a, and https://127.0.0.1/secret.'
+  );
+  assert.deepEqual(urls, ['https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct']);
+});
+
+test('parseGoogleNewsRss and parseArxivAtom parse public feeds safely', () => {
+  const rss = `<rss><channel><item><title>AI Breakthrough Announced</title><link>https://news.example.com/ai-breakthrough</link><pubDate>Mon, 20 Dec 2026 10:00:00 GMT</pubDate><source>Reuters</source><description>Researchers released an open model.</description></item></channel></rss>`;
+  const news = parseGoogleNewsRss(rss);
+  assert.equal(news.length, 1);
+  assert.equal(news[0].sourceType, 'news');
+  assert.equal(news[0].publisher, 'Reuters');
+  assert.equal(news[0].date, '2026-12-20');
+
+  const atom = `<feed><entry><id>http://arxiv.org/abs/2601.00001v1</id><title>Sparse Attention Scaling</title><summary>A study of efficient attention layers.</summary><published>2026-01-05T00:00:00Z</published><author><name>Ada Lovelace</name></author></entry></feed>`;
+  const papers = parseArxivAtom(atom);
+  assert.equal(papers.length, 1);
+  assert.equal(papers[0].sourceType, 'academic');
+  assert.equal(papers[0].url, 'https://arxiv.org/abs/2601.00001v1');
+  assert.match(papers[0].snippet, /Ada Lovelace/);
+});
+
+test('buildParallelSubQueries splits comparative prompts into parallel entity queries', () => {
+  const cmp = buildParallelSubQueries(
+    'Compare Llama 3.3 vs Qwen 2.5 open source models',
+    'Llama 3.3 vs Qwen 2.5 open source models'
+  );
+  assert.ok(cmp.length >= 2);
+  assert.ok(cmp.some((q) => /llama 3\.3/i.test(q)));
+  assert.ok(cmp.some((q) => /qwen 2\.5/i.test(q)));
+
+  const diff = buildParallelSubQueries(
+    'What is the difference between React and Vue?',
+    'difference between React and Vue'
+  );
+  assert.equal(diff.length, 3);
+  assert.ok(diff.some((q) => /^react$/i.test(q)));
+  assert.ok(diff.some((q) => /^vue$/i.test(q)));
+
+  const single = buildParallelSubQueries('Ada Lovelace', 'Ada Lovelace');
+  assert.deepEqual(single, ['Ada Lovelace']);
+});
+
+test('parseBingNewsRss unwraps safe HTTPS target URLs and drops loopback or HTTP redirects', () => {
+  const rss = `<rss xmlns:News="https://www.bing.com/news"><channel>
+    <item>
+      <title>Open Model Release 2026</title>
+      <link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fapnews.com%2farticle%2fopen-model-2026</link>
+      <pubDate>Mon, 21 Dec 2026 08:00:00 GMT</pubDate>
+      <News:Source>Associated Press</News:Source>
+      <description>A new open-weight model launched publicly.</description>
+    </item>
+    <item>
+      <title>Blocked Loopback Redirect</title>
+      <link>http://www.bing.com/news/apiclick.aspx?url=https%3a%2f%2f127.0.0.1%2fadmin</link>
+      <News:Source>Evil</News:Source>
+    </item>
+    <item>
+      <title>Blocked Plain HTTP</title>
+      <link>http://www.bing.com/news/apiclick.aspx?url=http%3a%2f%2fexample.com%2fstory</link>
+      <News:Source>Plain</News:Source>
+    </item>
+  </channel></rss>`;
+  const items = parseBingNewsRss(rss);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].url, 'https://apnews.com/article/open-model-2026');
+  assert.equal(items[0].publisher, 'Associated Press');
+  assert.equal(items[0].sourceType, 'news');
+});
+
+test('rankAndDeduplicateRecords boosts URLs corroborated across independent providers', () => {
+  const records: PublicKnowledgeRecord[] = [
+    {
+      id: 'solo',
+      title: 'Intro to Rust Async Patterns',
+      url: 'https://example.org/solo-guide',
+      snippet: 'Rust async overview.',
+      publisher: 'Blog A',
+      sourceType: 'web',
+      relevanceScore: 0,
+    },
+    {
+      id: 'corr1',
+      title: 'Guide to Rust Async Runtime',
+      url: 'https://example.org/shared-guide',
+      snippet: 'Rust async overview.',
+      publisher: 'Hacker News',
+      sourceType: 'web',
+      relevanceScore: 0,
+    },
+    {
+      id: 'corr2',
+      title: 'Guide to Rust Async Runtime',
+      url: 'https://example.org/shared-guide#top',
+      snippet: 'Rust async overview.',
+      publisher: 'Bing News',
+      sourceType: 'web',
+      relevanceScore: 0,
+    },
+  ];
+  const ranked = rankAndDeduplicateRecords(records, 'Rust Async');
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].url, 'https://example.org/shared-guide');
+  assert.ok(ranked[0].relevanceScore > ranked[1].relevanceScore);
+});
+

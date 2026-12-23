@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 32
-**Issues Resolved**: 16
+**Reviewed Files**: 36
+**Issues Resolved**: 23
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -22,6 +22,12 @@
 | React State Updater & Reset Quirks | `src/App.tsx` | 345 / 1196 | Cloud merge called nested state setters inside a `setConversations` updater, Reset Workspace hid the welcome screen when empty, and Agent Mode hardcoded a model label. | Low | Fixed | Moved merge updates outside the state updater, set welcome screen state from `freshConvs.length === 0`, and used the active model label. |
 | Markdown Links & Heading Hierarchy | `src/components/MarkdownRenderer.tsx` | 157 / 574 | URLs containing balanced parentheses broke link parsing and all headings rendered as `<h3>`. | Low | Fixed | Supported single-level balanced parentheses in `http(s)` links safely and mapped headings to semantic `h2`/`h3`/`h4`. |
 | Legacy Showcase Data & Copy | `src/data/seedData.ts` & `src/components/SettingsView.tsx` | 1 / 599 | Accounts previously saw default showcase conversations and reset copy mentioned restoring a starter workspace. | Low | Fixed | Emptied all default seed collections, cleared legacy IDs on load, showed clean empty-state messaging, and updated reset confirmation text. |
+| Redirect Target Safety & Response Type Check | `server/publicKnowledge.ts` | 491 | Outbound public-record fetches checked the initial URL but allowed automatic redirects without re-checking the redirect target or verifying JSON content type. | High | Fixed | Switched to manual redirects (max 2 hops), re-validated every `Location` target as HTTPS on a public host, and checked JSON content type before parsing. |
+| Outbound Search Before Usage Check | `server.ts` | 1277 / 2058 | `/api/chat` and `/api/agent/step` queried external public-record APIs before reserving user token allowance, allowing duplicate or over-limit requests to trigger unnecessary external requests. | High | Fixed | Moved token reservation ahead of external public-record fetches and wrapped searches in safe fallbacks so blocked, duplicate, and over-limit calls make zero outbound fetches. |
+| Missing Model Fallback on Verify & Agent Routes | `server.ts` | 1061 / 1914 / 2105 | `/api/verify`, `/api/agent/plan`, and `/api/agent/step` failed directly when the primary model hit temporary `429`/`503` spikes. | Medium | Fixed | Added clean fallback to the fast model on transient errors across verification, planning, and agent execution routes, and preserved the prompt-derived fallback title if `/api/title` fails. |
+| Repeated Public-Record Latency | `server/publicKnowledge.ts` | 896 | Identical or regenerated research questions repeatedly called external APIs. | Medium | Fixed | Added a bounded 2-minute, 100-entry in-memory cache so repeated lookups resolve immediately. |
+| Token Ledger Key, Temp-File & Stale Lock Hardening | `server/tokenManager.ts` | 555 / 591 / 634 | Composite keys used `::`, temp filenames lacked randomness across concurrent users, JSON writes were pretty-printed, and orphaned reservations had no expiry. | Medium | Fixed | Switched to unambiguous JSON tuple keys, compact atomic writes with random temp suffixes, and automatic 5-minute expiry for orphaned reservations. |
+| Missing Client Timeouts & Request IDs | `src/utils/memoryEngine.ts`, `src/components/AgentModeView.tsx`, `src/App.tsx` | 73 / 124 / 915 | Memory embedding fetches lacked a timeout, and Verify/Agent calls omitted explicit idempotency request IDs and safe non-JSON error handling. | Medium | Fixed | Added an 8-second timeout to memory embedding requests, sent unique `x-request-id` headers on Verify and Agent calls, and guarded response parsing with `.catch(() => ({}))`. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
@@ -95,3 +101,25 @@ Enforced `verifySameOriginCsrf`, cumulative base64 validation with assistant-tur
 
 #### Conclusion
 **Fix Verified** - Build succeeded, TypeScript lint passed with zero errors, 28/28 unit tests passed, native Node imports loaded cleanly (`ALL_NATIVE_IMPORTS_OK`), and both desktop and mobile views rendered cleanly with zero overflow and zero showcase/demo data (only the expected disabled-HMR WebSocket message in dev console).
+
+---
+
+### 4. End-to-End Hardening & Resilience Verification
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Outbound Redirect Safety, Pre-Fetch Quota Gating, Key Collision & Stale Reservation Lock |
+| Impact | High |
+| Affected File | `server/publicKnowledge.ts:491`, `server.ts:1325`, `server/tokenManager.ts:555` |
+| Test Scenario | Redirecting upstream URLs, duplicate `requestId` replay against `/api/chat`, `userId="a::b"` / `requestId="c"` vs `userId="a"` / `requestId="b::c"`, and orphaned reservation older than 5 minutes |
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Upstream API responds with HTTP `302` to a private/loopback or non-HTTPS address | `fetchJsonWithGuard` intercepts manual redirect and returns `null` before contacting target |
+| 2 | Replayed or over-limit request hits `POST /api/chat` or `POST /api/agent/step` | `tokenManager.reserve()` rejects with `409`/`429` before `searchPublicKnowledge()` executes |
+| 3 | Distinct `(userId, requestId)` pairs containing `::` call `reserve()` | JSON tuple key keeps both entries isolated with zero collision |
+| 4 | Orphaned reservation remains unsettled past 5 minutes | `getReservedTotal()` expires the stale lock automatically so user allowance recovers |
+
+#### Conclusion
+**Fix Verified** - Regression tests, live endpoint checks, and production build checks confirm every safeguard works end-to-end.

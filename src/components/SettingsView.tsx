@@ -1,8 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import { MODEL_MODES } from '../data/seedData';
 import { TokenUsageSnapshot, UserSettings } from '../types';
 import { loadAdminUserDirectory, UserDirectoryItem } from '../utils/firestoreSync';
+import {
+  GEMINI_VOICE_META,
+  GEMINI_VOICE_PRESETS,
+  normalizeGeminiVoice,
+} from '../utils/pcmAudioBuffer';
+import { PcmStreamPlayer } from '../utils/pcmStreamPlayer';
 
 type SettingsSectionId =
   | 'general'
@@ -65,6 +71,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsSectionId>(initialTab);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
+  const previewPlayerRef = useRef<PcmStreamPlayer | null>(null);
   const [adminUsers, setAdminUsers] = useState<UserDirectoryItem[]>([]);
   const [adminUsersLoading, setAdminUsersLoading] = useState(false);
   const [adminUsersError, setAdminUsersError] = useState<string | null>(null);
@@ -72,6 +80,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    return () => {
+      previewPlayerRef.current?.dispose();
+      previewPlayerRef.current = null;
+    };
+  }, []);
+
+  const handlePreviewVoice = (preset?: string) => {
+    const targetVoice = normalizeGeminiVoice(preset || settings.voiceName);
+    if (!previewPlayerRef.current) {
+      previewPlayerRef.current = new PcmStreamPlayer({
+        voice: targetVoice,
+        playbackRate: settings.voiceRate || 1.12,
+      });
+    }
+    const player = previewPlayerRef.current;
+    player.setVoice(targetVoice);
+    player.setPlaybackRate(settings.voiceRate || 1.12);
+    void player.warmup();
+    setPreviewingVoice(targetVoice);
+    const turnId = player.beginTurn({
+      onEnded: () => setPreviewingVoice((curr) => (curr === targetVoice ? null : curr)),
+    });
+    const meta = GEMINI_VOICE_META[targetVoice];
+    player.enqueueText(`Hi! I am ${targetVoice}, your ${meta.tone.toLowerCase()} ${meta.gender} assistant voice.`, turnId);
+    player.finishTurn(turnId);
+  };
 
   useEffect(() => {
     if (activeTab !== 'admin_users' || !isAdmin || !firebaseUser) return;
@@ -402,20 +438,62 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <h2 className="font-title text-base font-semibold text-on-surface">Voice</h2>
               <ToggleRow
                 title="Speak replies aloud in Voice Mode"
-                description="Use browser speech synthesis to read NEXUS AI responses during voice sessions."
+                description="Stream low-latency 24kHz audio via AudioWorklet with automatic gender-matched local fallback."
                 checked={settings.voiceAutoSpeak}
                 onToggle={() => onUpdateSettings({ voiceAutoSpeak: !settings.voiceAutoSpeak })}
               />
+              <div className="flex flex-col gap-2 pt-2">
+                <span className="text-xs text-on-surface-variant">Voice Preset</span>
+                <div className="flex flex-wrap gap-2">
+                  {GEMINI_VOICE_PRESETS.map((preset) => {
+                    const meta = GEMINI_VOICE_META[preset];
+                    const selected = normalizeGeminiVoice(settings.voiceName) === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          onUpdateSettings({ voiceName: preset });
+                          handlePreviewVoice(preset);
+                        }}
+                        className={`px-3.5 py-2 rounded-lg text-xs font-label border transition-colors ${
+                          selected
+                            ? 'bg-primary text-on-primary border-primary font-semibold'
+                            : 'bg-surface-container-high text-on-surface border-outline-variant hover:bg-surface-container-highest'
+                        }`}
+                      >
+                        {preset} · {meta.gender === 'female' ? 'Female' : 'Male'} · {meta.tone}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewVoice()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-surface-container-high border border-outline-variant text-xs font-label text-on-surface hover:bg-surface-container-highest transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-sm" aria-hidden="true">
+                      {previewingVoice ? 'graphic_eq' : 'volume_up'}
+                    </span>
+                    <span>
+                      {previewingVoice
+                        ? `Playing ${previewingVoice}…`
+                        : `Preview ${normalizeGeminiVoice(settings.voiceName)}`}
+                    </span>
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-col gap-1.5 max-w-xs pt-2">
                 <div className="flex items-center justify-between text-xs text-on-surface-variant">
                   <span>Speech Playback Speed</span>
-                  <span className="font-mono tabular-nums">{settings.voiceRate.toFixed(1)}x</span>
+                  <span className="font-mono tabular-nums">{Number(settings.voiceRate.toFixed(2))}x</span>
                 </div>
                 <input
                   type="range"
                   min="0.8"
-                  max="1.4"
-                  step="0.1"
+                  max="1.6"
+                  step="0.05"
                   value={settings.voiceRate}
                   onChange={(e) => onUpdateSettings({ voiceRate: Number(e.target.value) })}
                   className="accent-primary"

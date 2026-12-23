@@ -6,6 +6,8 @@ export type PublicSourceType =
   | 'government'
   | 'academic'
   | 'encyclopedia'
+  | 'news'
+  | 'open_source'
   | 'web';
 
 export interface PublicKnowledgeRecord {
@@ -18,6 +20,8 @@ export interface PublicKnowledgeRecord {
   date?: string;
   citationCount?: number;
   relevanceScore: number;
+  pageRead?: boolean;
+  pageExcerpt?: string;
 }
 
 export interface CitationMetadata {
@@ -28,6 +32,7 @@ export interface CitationMetadata {
   date?: string;
   snippet?: string;
   relevanceScore?: number;
+  pageRead?: boolean;
 }
 
 export interface PublicKnowledgeBundle {
@@ -38,6 +43,15 @@ export interface PublicKnowledgeBundle {
   contextText: string;
   citations: CitationMetadata[];
   durationMs: number;
+  broadenedRetry?: boolean;
+  broadenedQuery?: string;
+  pagesRead?: number;
+  subQueries?: string[];
+  providerStats?: {
+    dispatched: number;
+    succeeded: number;
+    emptyOrFailed: number;
+  };
 }
 
 export type PublicApiSourceId =
@@ -47,12 +61,29 @@ export type PublicApiSourceId =
   | 'crossref'
   | 'federal_register'
   | 'sec_edgar'
-  | 'github';
+  | 'github'
+  | 'github_repos'
+  | 'gitlab_repos'
+  | 'ddg_instant'
+  | 'google_news'
+  | 'bing_news'
+  | 'huggingface_models'
+  | 'huggingface_datasets'
+  | 'arxiv'
+  | 'hacker_news'
+  | 'stackoverflow'
+  | 'npm'
+  | 'crates_io'
+  | 'docker_hub';
 
-const USER_AGENT = 'NEXUS-AI-Research/1.0 (public-knowledge-retrieval)';
-const DEFAULT_TIMEOUT_MS = 5000;
+const USER_AGENT = 'NEXUS-AI-Research/2.0 (public-knowledge-retrieval)';
+const DEFAULT_TIMEOUT_MS = 4500;
+const PAGE_READ_TIMEOUT_MS = 3200;
 const MAX_RESPONSE_BYTES = 256 * 1024;
-const MAX_CONTEXT_CHARS = 9000;
+const MAX_PAGE_BYTES = 192 * 1024;
+const MAX_PAGE_EXCERPT_CHARS = 680;
+const MAX_PAGES_TO_READ = 3;
+const MAX_CONTEXT_CHARS = 5800;
 const MAX_RECORDS_RETURNED = 8;
 
 const STOP_WORDS = new Set([
@@ -87,12 +118,19 @@ export function shouldSearchPublicData(
     return true;
   }
 
-  // Respect tools whose primary purpose is non-web (unless the user explicitly asks to search public data)
   const text = (latestUserText || '').trim();
   if (!text || text.length < 8) return false;
 
+  // Avoid triggering public search for self-referential, assistant-meta, or clock/time questions
+  const selfOrMetaRe =
+    /\b(?:who\s+(?:is|are)\s+(?:your|you|my|this\s+account)|what\s+(?:is|are)\s+(?:your|you|my)|tell\s+me\s+(?:about\s+(?:yourself|you)|(?:the\s+)?(?:day|date|time))|(?:your|my)\s+(?:creator|owner|name|technology|technologies|tech\s+stack|voice|camera|customers?|users?|limits?|settings?)|this\s+account\s+i\s+am|can\s+you\s+see\s+me|what\s+(?:is\s+the\s+)?(?:time|day|date)\b|day\s+in\s+\w+\s+and\s+time)\b/i;
+
+  if (selfOrMetaRe.test(text)) {
+    return false;
+  }
+
   const explicitPublicSearchRe =
-    /\b(public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|info(?:rmation)?|databases?|registry|registries|sources?)|search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?)|look\s*up|google\s+\S+|multiple\s+sources|various\s+sources|cross[- ]?check|verify\s+(?:with|from)\s+sources|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|official\s+(?:records?|filings?|documents?|statistics|stats|reports?)|government\s+(?:data|records?|reports?|regulations?|rules?)|federal\s+register|sec\s+(?:filing|filings|edgar)|10-[kq]\b|8-k\b|def\s*14a|court\s+(?:record|records|case|filing)|patent\s+(?:record|records|filing)|open\s+data|dataset|datasets|census|statistics|stats\s+for|research\s+papers?|scientific\s+papers?|academic\s+papers?|peer[- ]reviewed|doi\b|journal\s+article|wikipedia|wikidata|latest\s+(?:news|data|report|study|research|version|release|law|policy|regulation|update|info)|current\s+(?:status|population|gdp|rate|price|law|policy|ceo|president|leader|version|events?)|recent\s+(?:study|studies|report|reports|news|filing|filings|rulings?|laws?|regulations?|papers?|events?|developments?)|who\s+(?:is|was)\s+the\s+(?:current|latest)|what\s+happened\s+(?:in|with|to)\b|as\s+of\s+20\d{2}|in\s+202[4-9]|https?:\/\/[^\s]+)/i;
+    /\b(public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|info(?:rmation)?|databases?|registry|registries|sources?|resources?)|open[- ]source\s+(?:models?|datasets?|repos?|repositories|projects?|tools?|packages?|libraries|data)|hugging\s*face|arxiv|github\s+repo|npm\s+package|search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?|news)|look\s*up|google\s+\S+|multiple\s+sources|various\s+sources|cross[- ]?check|verify\s+(?:with|from)\s+sources|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|official\s+(?:records?|filings?|documents?|statistics|stats|reports?)|government\s+(?:data|records?|reports?|regulations?|rules?)|federal\s+register|sec\s+(?:filing|filings|edgar)|10-[kq]\b|8-k\b|def\s*14a|court\s+(?:record|records|case|filing)|patent\s+(?:record|records|filing)|open\s+data|dataset|datasets|census|statistics|stats\s+for|research\s+papers?|scientific\s+papers?|academic\s+papers?|peer[- ]reviewed|doi\b|journal\s+article|wikipedia|wikidata|latest\s+(?:news|data|report|study|research|version|release|law|policy|regulation|update|info|models?|on\b)|news\s+(?:about|on|for)\b|current\s+(?:status|population|gdp|rate|price|law|policy|ceo|president|leader|version|events?)|recent\s+(?:study|studies|report|reports|news|filing|filings|rulings?|laws?|regulations?|papers?|events?|developments?|releases?|models?)|who\s+(?:is|was)\s+(?:the\s+)?(?:current|latest|\S+)|what\s+happened\s+(?:in|with|to)\b|check\s+(?:public\s+)?records?\b|as\s+of\s+20\d{2}|in\s+202[4-9]|https?:\/\/[^\s]+)/i;
 
   if (explicitPublicSearchRe.test(text)) {
     return true;
@@ -102,7 +140,6 @@ export function shouldSearchPublicData(
   if (
     activeTool === 'Image Generation' ||
     activeTool === 'Image Understanding' ||
-    activeTool === 'Voice Mode' ||
     modelMode === 'creative'
   ) {
     return false;
@@ -111,15 +148,13 @@ export function shouldSearchPublicData(
   const codingOnlyRe =
     /\b(refactor|typescript|javascript|python|react|css|html|tailwind|regex|sql\s+query|substring|in\s+(?:my|this|the)\s+(?:code|file|repo|array|list|string|function|database)|function\s+that|write\s+(?:a|an)\s+(?:function|class|component|script|test|poem|story|essay|email)|debug\s+this|fix\s+this\s+code|explain\s+this\s+code)\b/i;
 
-  // Natural search / lookup requests (e.g. "search for <person/topic>", "search about ...", "find info on ...")
   const naturalSearchRe =
-    /^(?:(?:hey|hi|hello|please|can\s+you|could\s+you|would\s+you)\s+)*(?:search\s+(?:for|about|up)?|find\s+(?:out\s+)?(?:about|info(?:rmation)?|details|profiles?|results?)?(?:\s+(?:on|about|for))?|lookup|tell\s+me\s+about|what\s+do\s+you\s+know\s+about)\s+\S.{2,}/i;
+    /^(?:(?:hey|hi|hello|please|can\s+you|could\s+you|would\s+you)\s+)*(?:search\s+(?:for|about|up)?|find\s+(?:out\s+)?(?:about|info(?:rmation)?|details|profiles?|results?|models?|datasets?|repos?)?(?:\s+(?:on|about|for))?|lookup|research|tell\s+me\s+about|what\s+do\s+you\s+know\s+about)\s+\S.{2,}/i;
 
   if (naturalSearchRe.test(text) && !codingOnlyRe.test(text) && modelMode !== 'coding') {
     return true;
   }
 
-  // Factual entity / knowledge lookup questions phrased naturally
   const factualQuestionRe =
     /^(?:who|what|where|when)\s+(?:is|are|was|were|did)\b.{10,}/i;
 
@@ -142,12 +177,12 @@ export function extractPublicSearchQuery(rawText: string): string {
       ''
     )
     .replace(
-      /^(?:search|find|look\s*up|lookup|google|gather|retrieve|check|tell\s+me)\s+(?:in\s+)?(?:the\s+)?(?:public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|information|info|sources?)|web|internet|various\s+sources|multiple\s+sources|out\s+about|info(?:rmation)?|details|profiles?|results?)?\s*(?:about|for|on|regarding|of)?\s*/i,
+      /^(?:search|find|look\s*up|lookup|google|gather|retrieve|check|research|tell\s+me)\s+(?:in\s+)?(?:the\s+)?(?:public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|information|info|sources?|resources?)|web|internet|various\s+sources|multiple\s+sources|out\s+about|info(?:rmation)?|details|profiles?|results?)?\s*(?:about|for|on|regarding|of)?\s*/i,
       ''
     )
     .replace(/^(?:who|what)\s+(?:is|are|was|were)\s+/i, '')
     .replace(
-      /\b(?:from\s+(?:various|multiple|different|official)\s+sources|and\s+(?:give|provide|share|summarize|explain|list|compare|show|tell)\b.*|mostly\s+related\s+to.*|with\s+(?:citations|sources|key\s+facts|references)|cite\s+sources|please)\b/gi,
+      /\b(?:from\s+(?:various|multiple|different|official)\s+sources|and\s+(?:(?:briefly|quickly|also|please)\s+)*(?:give|provide|share|summarize|explain|list|compare|show|tell)\b.*|mostly\s+related\s+to.*|with\s+(?:citations|sources|key\s+facts|references)|cite\s+sources|please)\b/gi,
       ' '
     )
     .replace(/["'`<>?.!]+/g, ' ')
@@ -161,37 +196,192 @@ export function extractPublicSearchQuery(rawText: string): string {
 }
 
 /**
- * Select the most relevant public-record APIs for the user's query so every search
- * queries multiple independent authoritative sources without unnecessary latency.
+ * Extract safe public HTTPS URLs explicitly pasted by the user (max 3).
+ */
+export function extractExplicitHttpsUrls(rawText: string): string[] {
+  const matches = (rawText || '').match(/https:\/\/[^\s<>"')\]]+/gi) || [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of matches) {
+    const cleaned = m.replace(/[.,;:!?]+$/, '');
+    const safe = toSafeHttpUrl(cleaned, { blockPrivateHosts: true });
+    if (!safe || !safe.startsWith('https://')) continue;
+    const key = canonicalizeUrlKey(safe);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(safe);
+    if (out.length >= MAX_PAGES_TO_READ) break;
+  }
+  return out;
+}
+
+/**
+ * Build a broader fallback query when the first search returns zero or weak results.
+ * Returns null if the query cannot be meaningfully broadened.
+ */
+export function buildBroadenedQuery(query: string): string | null {
+  const original = (query || '').trim();
+  if (!original) return null;
+
+  const coreTokens = original
+    .replace(/\b20\d{2}\b/g, ' ')
+    .replace(/\b(?:best|top|full|complete|official|new|latest|recent|updated|free|guide|tutorial|overview|comparison|review|details|info|information|news|paper|papers|model|models|dataset|datasets|repo|repos|package|library)\b/gi, ' ')
+    .replace(/[^a-zA-Z0-9.\s-]/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.replace(/^\.+|\.+$/g, '').trim())
+    .filter((t) => t.length >= 2 && (!STOP_WORDS.has(t.toLowerCase()) || /^\d+(\.\d+)*$/.test(t)));
+
+  let candidate = '';
+  if (coreTokens.length >= 4) {
+    // Keep the most distinctive terms (up to 3 words) when very long
+    candidate = coreTokens.slice(0, 3).join(' ');
+    if (candidate.toLowerCase() === original.toLowerCase()) {
+      candidate = coreTokens.slice(-3).join(' ');
+    }
+  } else if (coreTokens.length >= 1) {
+    candidate = coreTokens.join(' ');
+  }
+
+  const normalized = candidate.replace(/\s+/g, ' ').trim();
+  if (!normalized || normalized.length < 3) return null;
+  if (normalized.toLowerCase() === original.toLowerCase()) {
+    const words = original.split(/\s+/).filter(Boolean);
+    if (words.length >= 4) {
+      const shortened = words.slice(-2).join(' ').trim();
+      return shortened.length >= 3 && shortened.toLowerCase() !== original.toLowerCase()
+        ? shortened
+        : null;
+    }
+    return null;
+  }
+  return normalized.slice(0, 120);
+}
+
+/**
+/**
+ * Decompose comparative or multi-entity questions into up to `maxQueries` focused
+ * queries so the synthesis engine can dispatch parallel searches simultaneously.
+ */
+export function buildParallelSubQueries(
+  rawText: string,
+  mainQuery: string,
+  maxQueries = 3
+): string[] {
+  const base = (mainQuery || '').trim();
+  if (!base) return [];
+  const cap = Math.max(1, Math.min(3, Math.floor(maxQueries)));
+  if (cap === 1) return [base];
+
+  const out: string[] = [base];
+  const seen = new Set<string>([base.toLowerCase()]);
+
+  const pushUnique = (candidate: string) => {
+    const cleaned = extractPublicSearchQuery(candidate)
+      .replace(/^(?:compare|comparison\s+of|difference\s+between|differences\s+between|between)\s+/i, '')
+      .replace(/\s+(?:open[- ]?source\s+)?(?:models?|datasets?|repos?|frameworks?|libraries|packages?)\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length < 2 || cleaned.length > 80) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key) || STOP_WORDS.has(key)) return;
+    seen.add(key);
+    out.push(cleaned);
+  };
+
+  const source = `${rawText || ''} ${base}`;
+  // Detect explicit comparative patterns: "compare X vs Y", "X versus Y", "difference between X and Y"
+  const compareMatch =
+    source.match(
+      /\b(?:compare|comparison\s+(?:of|between)|difference(?:s)?\s+between|trade-?offs?\s+between)\s+([^,.?!;]{2,60}?)\s+(?:vs\.?|versus|and|with)\s+([^,.?!;]{2,60})/i
+    ) ||
+    base.match(/\b([a-zA-Z0-9._+-]+(?:\s+[a-zA-Z0-9._+-]+){0,3})\s+(?:vs\.?|versus)\s+([a-zA-Z0-9._+-]+(?:\s+[a-zA-Z0-9._+-]+){0,3})\b/i);
+
+  if (compareMatch) {
+    pushUnique(compareMatch[1]);
+    pushUnique(compareMatch[2]);
+  }
+
+  return out.slice(0, cap);
+}
+
+/**
+ * Select the most relevant public-record, multi-provider web search, and open-source
+ * directory APIs so every query fans out simultaneously across independent sources.
  */
 export function selectPublicSources(query: string, rawText = ''): PublicApiSourceId[] {
   const combined = `${query} ${rawText}`.toLowerCase();
-  const sources = new Set<PublicApiSourceId>(['wikipedia', 'openalex']);
+  // Always dispatch across multiple independent search providers + GitHub open-source directory
+  const sources = new Set<PublicApiSourceId>([
+    'wikipedia',
+    'ddg_instant',
+    'google_news',
+    'bing_news',
+    'hacker_news',
+    'openalex',
+    'github_repos',
+  ]);
 
-  if (
+  const isNewsIntent =
+    /\b(news|latest|today|yesterday|this\s+week|this\s+month|breaking|recent|current|update|updates|announced|launch|released|happened|events?|202[4-9])\b/i.test(
+      combined
+    );
+  const isOpenSourceIntent =
+    /\b(open[- ]?source|model|models|llm|llms|ai|weights|checkpoint|benchmark|hugging\s*face|dataset|datasets|github|gitlab|repo|repository|repositories|library|libraries|framework|sdk|cli|tool|tools|code|plugin|package|npm|rust|crate|cargo|docker|container|image|javascript|typescript|node\.?js|react|python|api|self[- ]hosted|inference|gguf|lora|transformer|embedding|rag|fine[- ]tun|ollama)\b/i.test(
+      combined
+    );
+  const isTechDevIntent =
+    /\b(error\s+(?:message|code|handling|fix)|exception|stack\s*overflow|how\s+to\s+(?:install|fix|debug|configure|deploy)|install|configure|latency|docker|kubernetes|linux|rust|cargo|crate|sql|css|html|vite|express|firebase|npm|react|node\.?js|typescript|javascript|gitlab|github)\b/i.test(
+      combined
+    );
+  const isRustIntent = /\b(rust|cargo|crate|crates|tokio|serde|axum|actix|wasm)\b/i.test(combined);
+  const isDockerIntent = /\b(docker|container|dockerfile|kubernetes|k8s|helm|ollama|self[- ]hosted|compose)\b/i.test(combined);
+  const isAcademicIntent =
+    /\b(paper|papers|study|studies|research|journal|doi|academic|scientific|science|clinical|medical|biology|physics|chemistry|engineering|algorithm|benchmark|peer[- ]reviewed|citation|citations|author|university|published|arxiv|preprint)\b/i.test(
+      combined
+    );
+  const isSecIntent =
     /\b(sec|edgar|10-k|10-q|8-k|def\s*14a|filing|filings|annual\s+report|quarterly\s+report|public\s+company|corporation|inc\.|corp\.|nasdaq|nyse|ticker|shareholder|revenue|earnings)\b/i.test(
       combined
-    )
-  ) {
-    sources.add('sec_edgar');
-  }
-
-  if (
+    );
+  const isGovIntent =
     /\b(law|laws|legal|regulation|regulations|regulatory|rule|rules|federal|government|agency|epa|fda|fcc|ftc|doj|usda|irs|congress|executive\s+order|policy|policies|public\s+notice|statute|code\s+of\s+federal|compliance|record|records|notice|register)\b/i.test(
       combined
-    )
-  ) {
-    sources.add('federal_register');
+    );
+
+  if (isSecIntent) sources.add('sec_edgar');
+  if (isGovIntent) sources.add('federal_register');
+
+  if (isNewsIntent) {
+    sources.add('google_news');
+    sources.add('bing_news');
+    sources.add('hacker_news');
   }
 
-  if (
-    /\b(paper|papers|study|studies|research|journal|doi|academic|scientific|science|clinical|medical|biology|physics|chemistry|engineering|algorithm|benchmark|peer[- ]reviewed|citation|citations|author|university|published)\b/i.test(
-      combined
-    )
-  ) {
+  if (isOpenSourceIntent) {
+    sources.add('huggingface_models');
+    sources.add('huggingface_datasets');
+    sources.add('gitlab_repos');
+    sources.add('arxiv');
+  }
+
+  if (isRustIntent) sources.add('crates_io');
+  if (isDockerIntent) sources.add('docker_hub');
+
+  if (isTechDevIntent) {
+    sources.add('stackoverflow');
+    sources.add('gitlab_repos');
+    if (/\b(npm|node|javascript|typescript|react|vite|express|package|install)\b/i.test(combined)) {
+      sources.add('npm');
+    }
+  }
+
+  if (isAcademicIntent) {
     sources.add('crossref');
-  } else {
-    // General entity/knowledge queries benefit strongly from structured Wikidata, CrossRef & public GitHub profiles
+    sources.add('arxiv');
+  }
+
+  // Always cover broad public entity, scholarly, and profile records for general queries
+  if (!isSecIntent && !isGovIntent && !isOpenSourceIntent && !isAcademicIntent && !isTechDevIntent) {
     sources.add('wikidata');
     sources.add('crossref');
     sources.add('github');
@@ -202,12 +392,17 @@ export function selectPublicSources(query: string, rawText = ''): PublicApiSourc
 
 function decodeHtmlEntities(input: string): string {
   return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;|&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : ' ';
+    })
     .replace(/&#(\d+);/g, (_m, code) => {
       const n = Number(code);
       return Number.isFinite(n) && n >= 32 && n <= 126 ? String.fromCharCode(n) : ' ';
@@ -222,6 +417,33 @@ function sanitizeSnippet(raw: string, maxLen = 420): string {
   const redacted = detectAndRedactSecrets(withoutTags).redactedText;
   if (redacted.length <= maxLen) return redacted;
   return `${redacted.slice(0, maxLen - 1).trim()}…`;
+}
+
+/**
+ * Extract readable prose from raw HTML/text without executing scripts, stripping chrome
+ * (scripts, styles, nav, header, footer, aside, svg), decoding entities, and redacting secrets.
+ */
+export function extractReadableTextFromHtml(rawHtml: string, maxChars = MAX_PAGE_EXCERPT_CHARS): string {
+  const input = String(rawHtml || '');
+  if (!input.trim()) return '';
+  const cleaned = input
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|canvas|iframe|nav|header|footer|aside|form|button)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  const decoded = decodeHtmlEntities(cleaned)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 25)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const redacted = detectAndRedactSecrets(decoded).redactedText;
+  if (redacted.length <= maxChars) return redacted;
+  return `${redacted.slice(0, maxChars - 1).trim()}…`;
 }
 
 function escapeXmlDelimiters(text: string): string {
@@ -292,10 +514,23 @@ export function rankAndDeduplicateRecords(
   const maxPerPublisher = opts?.maxPerPublisher ?? 2;
   const preferRecent =
     opts?.preferRecent ??
-    /\b(latest|recent|current|new|today|update|202[4-9])\b/i.test(query);
+    /\b(latest|recent|current|new|today|update|news|202[4-9])\b/i.test(query);
   const queryLower = query.toLowerCase().trim();
   const tokens = tokenizeQuery(query);
   const currentYear = new Date().getUTCFullYear();
+
+  const urlProviders = new Map<string, Set<string>>();
+  for (const rec of records) {
+    const safeUrl = toSafeHttpUrl(rec.url, { blockPrivateHosts: true });
+    if (!safeUrl) continue;
+    const key = canonicalizeUrlKey(safeUrl);
+    let set = urlProviders.get(key);
+    if (!set) {
+      set = new Set<string>();
+      urlProviders.set(key, set);
+    }
+    set.add(rec.publisher.toLowerCase());
+  }
 
   const scored = records
     .map((rec) => {
@@ -308,7 +543,6 @@ export function rankAndDeduplicateRecords(
 
       let score = 0;
 
-      // Exact phrase match gets highest relevance weight (strip leading filler words like "latest")
       const corePhrase = tokens.length >= 2 ? tokens.join(' ') : '';
       if (
         (queryLower.length >= 4 && titleLower.includes(queryLower)) ||
@@ -322,7 +556,6 @@ export function rankAndDeduplicateRecords(
         score += 24;
       }
 
-      // Query token overlap (title weighted 3x snippet)
       if (tokens.length > 0) {
         let matched = 0;
         for (const tok of tokens) {
@@ -340,16 +573,16 @@ export function rankAndDeduplicateRecords(
         score += 10;
       }
 
-      // Slight authority weight for primary public/government records
       if (rec.sourceType === 'government' || rec.sourceType === 'public_record') {
         score += 8;
-      } else if (rec.sourceType === 'academic') {
-        score += 6;
+      } else if (rec.sourceType === 'academic' || rec.sourceType === 'open_source') {
+        score += 7;
+      } else if (rec.sourceType === 'news') {
+        score += preferRecent ? 10 : 5;
       } else if (rec.sourceType === 'encyclopedia') {
         score += 5;
       }
 
-      // Recency boost for time-sensitive queries
       const year = extractYear(rec.date);
       if (year) {
         const age = Math.max(0, currentYear - year);
@@ -362,9 +595,14 @@ export function rankAndDeduplicateRecords(
         }
       }
 
-      // Mild scholarly impact bonus
       if (typeof rec.citationCount === 'number' && rec.citationCount > 0) {
         score += Math.min(8, Math.round(Math.log10(rec.citationCount + 1) * 2.5));
+      }
+
+      // Cross-provider corroboration bonus when multiple independent providers surface the same URL
+      const corroboratedCount = urlProviders.get(canonicalizeUrlKey(safeUrl))?.size || 1;
+      if (corroboratedCount > 1) {
+        score += Math.min(20, (corroboratedCount - 1) * 10);
       }
 
       return {
@@ -407,8 +645,8 @@ export function rankAndDeduplicateRecords(
 }
 
 /**
- * Format ranked public records into a bounded, XML-delimiter-safe context string
- * ready to be wrapped inside NEXUS's nonce-tagged untrusted data boundary.
+ * Format ranked public records (including full-page read excerpts when available)
+ * into a bounded, XML-delimiter-safe context string for untrusted data boundaries.
  */
 export function formatPublicKnowledgeContext(
   query: string,
@@ -424,11 +662,12 @@ export function formatPublicKnowledgeContext(
     const r = records[i];
     const parts = [
       `[${i + 1}] Title: ${escapeXmlDelimiters(r.title)}`,
-      `Source: ${escapeXmlDelimiters(r.publisher)} (${r.sourceType})`,
+      `Source: ${escapeXmlDelimiters(r.publisher)} (${r.sourceType})${r.pageRead ? ' [Full page read]' : ''}`,
       r.date ? `Date: ${escapeXmlDelimiters(r.date)}` : null,
       `Relevance: ${r.relevanceScore}/100`,
       `URL: ${escapeXmlDelimiters(r.url)}`,
       r.snippet ? `Excerpt: ${escapeXmlDelimiters(r.snippet)}` : null,
+      r.pageExcerpt ? `Page Content: ${escapeXmlDelimiters(r.pageExcerpt)}` : null,
     ].filter(Boolean);
 
     const block = `\n${parts.join('\n')}\n`;
@@ -464,6 +703,7 @@ export function mergeCitations(
         ...(c.date ? { date: c.date.slice(0, 32) } : {}),
         ...(c.snippet ? { snippet: c.snippet.slice(0, 260) } : {}),
         ...(typeof c.relevanceScore === 'number' ? { relevanceScore: c.relevanceScore } : {}),
+        ...(c.pageRead ? { pageRead: true } : {}),
       });
     } else {
       byKey.set(key, {
@@ -477,38 +717,69 @@ export function mergeCitations(
           typeof existing.relevanceScore === 'number'
             ? existing.relevanceScore
             : c.relevanceScore,
+        ...(existing.pageRead || c.pageRead ? { pageRead: true } : {}),
       });
     }
   };
 
-  // Prefer grounded model citations first (actually cited in answer), enriched by public-record metadata
   for (const c of primary) add(c);
   for (const c of secondary) add(c);
 
   return Array.from(byKey.values()).slice(0, maxCount);
 }
 
-async function fetchJsonWithGuard(
+async function fetchTextWithGuard(
   url: string,
-  extraHeaders?: Record<string, string>,
-  timeoutMs = DEFAULT_TIMEOUT_MS
-): Promise<any | null> {
-  const safeUrl = toSafeHttpUrl(url, { blockPrivateHosts: true });
-  if (!safeUrl || !safeUrl.startsWith('https://')) return null;
-
+  opts: {
+    extraHeaders?: Record<string, string>;
+    timeoutMs?: number;
+    maxBytes?: number;
+    accept?: string;
+    allowContentTypes: string[];
+  }
+): Promise<{ text: string; finalUrl: string } | null> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? MAX_RESPONSE_BYTES;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(safeUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': USER_AGENT,
-        ...(extraHeaders || {}),
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
+    let currentUrl = url;
+    let res: Response | null = null;
+
+    for (let hop = 0; hop <= 2; hop++) {
+      const safeUrl = toSafeHttpUrl(currentUrl, { blockPrivateHosts: true });
+      if (!safeUrl || !safeUrl.startsWith('https://')) return null;
+
+      res = await fetch(safeUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: opts.accept || 'application/json',
+          'User-Agent': USER_AGENT,
+          ...(opts.extraHeaders || {}),
+        },
+        signal: controller.signal,
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location || hop === 2) return null;
+        try {
+          currentUrl = new URL(location, safeUrl).toString();
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      currentUrl = safeUrl;
+      break;
+    }
+
+    if (!res || !res.ok) return null;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !opts.allowContentTypes.some((ct) => contentType.includes(ct))) {
+      return null;
+    }
 
     const reader = res.body?.getReader();
     if (!reader) return null;
@@ -520,15 +791,17 @@ async function fetchJsonWithGuard(
       if (done) break;
       if (!value) continue;
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_RESPONSE_BYTES) {
+      if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
         break;
       }
       chunks.push(value);
     }
 
-    const text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
-    return JSON.parse(text);
+    return {
+      text: Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8'),
+      finalUrl: currentUrl,
+    };
   } catch {
     return null;
   } finally {
@@ -536,11 +809,160 @@ async function fetchJsonWithGuard(
   }
 }
 
-async function searchWikipedia(query: string): Promise<PublicKnowledgeRecord[]> {
+async function fetchJsonWithGuard(
+  url: string,
+  extraHeaders?: Record<string, string>,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<any | null> {
+  const res = await fetchTextWithGuard(url, {
+    extraHeaders,
+    timeoutMs,
+    accept: 'application/json',
+    allowContentTypes: ['json', 'text/plain'],
+  });
+  if (!res) return null;
+  try {
+    return JSON.parse(res.text);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchXmlWithGuard(
+  url: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<string | null> {
+  const res = await fetchTextWithGuard(url, {
+    timeoutMs,
+    accept: 'application/atom+xml, application/rss+xml, application/xml, text/xml',
+    allowContentTypes: ['xml', 'rss', 'atom', 'text/plain'],
+  });
+  return res?.text ?? null;
+}
+
+function getTagValue(block: string, tagName: string): string {
+  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = block.match(re);
+  return match ? match[1].trim() : '';
+}
+
+export function parseGoogleNewsRss(xml: string, maxItems = 4): PublicKnowledgeRecord[] {
+  const itemMatches = String(xml || '').match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  const out: PublicKnowledgeRecord[] = [];
+  for (let i = 0; i < itemMatches.length && out.length < maxItems; i++) {
+    const block = itemMatches[i];
+    const title = sanitizeSnippet(getTagValue(block, 'title'), 180);
+    const linkRaw = decodeHtmlEntities(getTagValue(block, 'link')).trim();
+    const safeUrl = toSafeHttpUrl(linkRaw, { blockPrivateHosts: true });
+    if (!title || !safeUrl || !safeUrl.startsWith('https://')) continue;
+    const sourceRaw = getTagValue(block, 'source');
+    const publisher = sanitizeSnippet(sourceRaw || 'Google News', 60) || 'Google News';
+    const pubDateRaw = getTagValue(block, 'pubDate');
+    const parsedDate = pubDateRaw ? new Date(pubDateRaw) : null;
+    const date =
+      parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? parsedDate.toISOString().slice(0, 10)
+        : undefined;
+    const desc = sanitizeSnippet(getTagValue(block, 'description'), 300);
+    out.push({
+      id: `gnews_${i}_${title.slice(0, 16)}`,
+      title,
+      url: safeUrl,
+      snippet: desc && desc !== title ? desc : `News report published by ${publisher}.`,
+      publisher,
+      sourceType: 'news',
+      date,
+      relevanceScore: 0,
+    });
+  }
+  return out;
+}
+
+/**
+ * Unwrap Bing News RSS redirect links to their real HTTPS publisher URLs safely,
+ * blocking non-HTTPS, private/loopback hosts, and malformed redirect targets.
+ */
+export function parseBingNewsRss(xml: string, maxItems = 4): PublicKnowledgeRecord[] {
+  const itemMatches = String(xml || '').match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  const out: PublicKnowledgeRecord[] = [];
+  for (let i = 0; i < itemMatches.length && out.length < maxItems; i++) {
+    const block = itemMatches[i];
+    const title = sanitizeSnippet(getTagValue(block, 'title'), 180);
+    const rawLink = decodeHtmlEntities(getTagValue(block, 'link')).trim();
+    let targetUrl = rawLink;
+    try {
+      const parsed = new URL(rawLink);
+      const unwrapped = parsed.searchParams.get('url');
+      if (parsed.hostname.toLowerCase().endsWith('bing.com') && unwrapped) {
+        targetUrl = unwrapped;
+      }
+    } catch {
+      continue;
+    }
+    const safeUrl = toSafeHttpUrl(targetUrl, { blockPrivateHosts: true });
+    if (!title || !safeUrl || !safeUrl.startsWith('https://')) continue;
+    const sourceRaw = getTagValue(block, 'News:Source') || getTagValue(block, 'source');
+    const publisher = sanitizeSnippet(sourceRaw || 'Bing News', 60) || 'Bing News';
+    const pubDateRaw = getTagValue(block, 'pubDate');
+    const parsedDate = pubDateRaw ? new Date(pubDateRaw) : null;
+    const date =
+      parsedDate && !Number.isNaN(parsedDate.getTime())
+        ? parsedDate.toISOString().slice(0, 10)
+        : undefined;
+    const desc = sanitizeSnippet(getTagValue(block, 'description'), 340);
+    out.push({
+      id: `bnews_${i}_${title.slice(0, 16)}`,
+      title,
+      url: safeUrl,
+      snippet: desc && desc !== title ? desc : `News report published by ${publisher}.`,
+      publisher,
+      sourceType: 'news',
+      date,
+      relevanceScore: 0,
+    });
+  }
+  return out;
+}
+
+export function parseArxivAtom(xml: string, maxItems = 4): PublicKnowledgeRecord[] {
+  const entries = String(xml || '').match(/<entry\b[\s\S]*?<\/entry>/gi) || [];
+  const out: PublicKnowledgeRecord[] = [];
+  for (let i = 0; i < entries.length && out.length < maxItems; i++) {
+    const block = entries[i];
+    const title = sanitizeSnippet(getTagValue(block, 'title'), 180);
+    const idUrl = decodeHtmlEntities(getTagValue(block, 'id')).trim().replace(/^http:\/\//i, 'https://');
+    const safeUrl = toSafeHttpUrl(idUrl, { blockPrivateHosts: true });
+    if (!title || !safeUrl) continue;
+    const summary = sanitizeSnippet(getTagValue(block, 'summary'), 360);
+    const published = getTagValue(block, 'published').slice(0, 10) || undefined;
+    const authorMatches = block.match(/<name>([\s\S]*?)<\/name>/gi) || [];
+    const authors = authorMatches
+      .slice(0, 3)
+      .map((a) => sanitizeSnippet(a, 50))
+      .filter(Boolean)
+      .join(', ');
+    const snippet = [summary, authors ? `Authors: ${authors}.` : ''].filter(Boolean).join(' ');
+    out.push({
+      id: `arxiv_${i}_${title.slice(0, 14)}`,
+      title,
+      url: safeUrl,
+      snippet: sanitizeSnippet(snippet, 420),
+      publisher: 'arXiv',
+      sourceType: 'academic',
+      date: published,
+      relevanceScore: 0,
+    });
+  }
+  return out;
+}
+
+// --- Public Source Runners ---
+
+async function searchWikipedia(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     query
   )}&srlimit=4&srprop=snippet|timestamp&utf8=1&format=json`;
-  const data = await fetchJsonWithGuard(url);
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
   const items = data?.query?.search;
   if (!Array.isArray(items)) return [];
 
@@ -563,11 +985,11 @@ async function searchWikipedia(query: string): Promise<PublicKnowledgeRecord[]> 
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchWikidata(query: string): Promise<PublicKnowledgeRecord[]> {
+async function searchWikidata(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
     query
   )}&language=en&limit=3&format=json`;
-  const data = await fetchJsonWithGuard(url);
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
   const items = data?.search;
   if (!Array.isArray(items)) return [];
 
@@ -590,11 +1012,406 @@ async function searchWikidata(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchOpenAlex(query: string): Promise<PublicKnowledgeRecord[]> {
+async function searchDuckDuckGoInstant(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  if (!data || typeof data !== 'object') return [];
+  const out: PublicKnowledgeRecord[] = [];
+  if (typeof data.AbstractText === 'string' && data.AbstractText.trim() && typeof data.AbstractURL === 'string') {
+    const safeUrl = toSafeHttpUrl(data.AbstractURL, { blockPrivateHosts: true });
+    if (safeUrl) {
+      out.push({
+        id: 'ddg_abstract',
+        title: sanitizeSnippet(data.Heading || query, 160),
+        url: safeUrl,
+        snippet: sanitizeSnippet(data.AbstractText, 400),
+        publisher: sanitizeSnippet(data.AbstractSource || 'DuckDuckGo', 60),
+        sourceType: 'encyclopedia',
+        relevanceScore: 0,
+      });
+    }
+  }
+  const related = Array.isArray(data.RelatedTopics) ? data.RelatedTopics : [];
+  for (let i = 0; i < related.length && out.length < 3; i++) {
+    const t = related[i];
+    if (!t || typeof t.FirstURL !== 'string' || typeof t.Text !== 'string') continue;
+    const safeUrl = toSafeHttpUrl(t.FirstURL, { blockPrivateHosts: true });
+    if (!safeUrl) continue;
+    out.push({
+      id: `ddg_rel_${i}`,
+      title: sanitizeSnippet(t.Text.split(' - ')[0] || t.Text, 120),
+      url: safeUrl,
+      snippet: sanitizeSnippet(t.Text, 300),
+      publisher: 'DuckDuckGo',
+      sourceType: 'web',
+      relevanceScore: 0,
+    });
+  }
+  return out;
+}
+
+async function searchGoogleNews(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
+  const xml = await fetchXmlWithGuard(url, timeoutMs);
+  if (!xml) return [];
+  return parseGoogleNewsRss(xml, 4);
+}
+
+async function searchBingNews(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss&setlang=en`;
+  const xml = await fetchXmlWithGuard(url, timeoutMs);
+  if (!xml) return [];
+  return parseBingNewsRss(xml, 4);
+}
+
+async function searchArxiv(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(
+    query
+  )}&start=0&max_results=4&sortBy=relevance`;
+  const xml = await fetchXmlWithGuard(url, timeoutMs);
+  if (!xml) return [];
+  return parseArxivAtom(xml, 4);
+}
+
+function compactHfSearchQuery(query: string): string {
+  const cleaned = query
+    .replace(/\b(?:open[- ]?source|hugging\s*face|models?|datasets?|repos?|repositories|github|find|search|best|top|latest|free|ai|popular|famous|common|on)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length >= 2 ? cleaned : query;
+}
+
+async function searchHuggingFaceModels(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const q = compactHfSearchQuery(query);
+  const url = `https://huggingface.co/api/models?search=${encodeURIComponent(q)}&sort=downloads&direction=-1&limit=4`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((item: any, idx: number): PublicKnowledgeRecord | null => {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      if (!id) return null;
+      const safeUrl = toSafeHttpUrl(`https://huggingface.co/${id}`, { blockPrivateHosts: true });
+      if (!safeUrl) return null;
+      const task = typeof item?.pipeline_tag === 'string' ? item.pipeline_tag : '';
+      const downloads = typeof item?.downloads === 'number' ? item.downloads : undefined;
+      const likes = typeof item?.likes === 'number' ? item.likes : undefined;
+      const updated = typeof item?.lastModified === 'string' ? item.lastModified.slice(0, 10) : undefined;
+      const parts = [
+        'Open-source AI model on Hugging Face.',
+        task ? `Task: ${task}.` : '',
+        downloads !== undefined ? `Downloads: ${downloads.toLocaleString('en-US')}.` : '',
+        likes !== undefined ? `Likes: ${likes}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `hf_m_${idx}_${id}`,
+        title: `${id} — Hugging Face Model`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 360),
+        publisher: 'Hugging Face',
+        sourceType: 'open_source',
+        date: updated,
+        citationCount: downloads,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchHuggingFaceDatasets(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const q = compactHfSearchQuery(query);
+  const url = `https://huggingface.co/api/datasets?search=${encodeURIComponent(q)}&sort=downloads&direction=-1&limit=4`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((item: any, idx: number): PublicKnowledgeRecord | null => {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      if (!id) return null;
+      const safeUrl = toSafeHttpUrl(`https://huggingface.co/datasets/${id}`, { blockPrivateHosts: true });
+      if (!safeUrl) return null;
+      const downloads = typeof item?.downloads === 'number' ? item.downloads : undefined;
+      const likes = typeof item?.likes === 'number' ? item.likes : undefined;
+      const updated = typeof item?.lastModified === 'string' ? item.lastModified.slice(0, 10) : undefined;
+      const parts = [
+        'Open-source dataset on Hugging Face.',
+        downloads !== undefined ? `Downloads: ${downloads.toLocaleString('en-US')}.` : '',
+        likes !== undefined ? `Likes: ${likes}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `hf_d_${idx}_${id}`,
+        title: `${id} — Hugging Face Dataset`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 360),
+        publisher: 'Hugging Face Datasets',
+        sourceType: 'open_source',
+        date: updated,
+        citationCount: downloads,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchGitHubRepos(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=4`;
+  const data = await fetchJsonWithGuard(
+    url,
+    {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': USER_AGENT,
+    },
+    timeoutMs
+  );
+  const items = data?.items;
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((repo: any, idx: number): PublicKnowledgeRecord | null => {
+      const fullName = typeof repo?.full_name === 'string' ? repo.full_name.trim() : '';
+      const safeUrl = toSafeHttpUrl(repo?.html_url, { blockPrivateHosts: true });
+      if (!fullName || !safeUrl) return null;
+      const desc = typeof repo?.description === 'string' ? repo.description : '';
+      const lang = typeof repo?.language === 'string' ? repo.language : '';
+      const stars = typeof repo?.stargazers_count === 'number' ? repo.stargazers_count : undefined;
+      const updated = typeof repo?.updated_at === 'string' ? repo.updated_at.slice(0, 10) : undefined;
+      const license = repo?.license?.spdx_id && repo.license.spdx_id !== 'NOASSERTION' ? repo.license.spdx_id : '';
+      const parts = [
+        desc || 'Open-source GitHub repository.',
+        lang ? `Language: ${lang}.` : '',
+        stars !== undefined ? `Stars: ${stars.toLocaleString('en-US')}.` : '',
+        license ? `License: ${license}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `gh_repo_${repo?.id ?? idx}`,
+        title: `${fullName} — GitHub`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 380),
+        publisher: 'GitHub',
+        sourceType: 'open_source',
+        date: updated,
+        citationCount: stars,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchHackerNews(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=4`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  const hits = data?.hits;
+  if (!Array.isArray(hits)) return [];
+  return hits
+    .map((hit: any, idx: number): PublicKnowledgeRecord | null => {
+      const title = sanitizeSnippet(hit?.title || '', 180);
+      const rawUrl =
+        (typeof hit?.url === 'string' && hit.url) ||
+        (hit?.objectID ? `https://news.ycombinator.com/item?id=${encodeURIComponent(hit.objectID)}` : '');
+      const safeUrl = toSafeHttpUrl(rawUrl, { blockPrivateHosts: true });
+      if (!title || !safeUrl) return null;
+      const points = typeof hit?.points === 'number' ? hit.points : undefined;
+      const comments = typeof hit?.num_comments === 'number' ? hit.num_comments : undefined;
+      const date = typeof hit?.created_at === 'string' ? hit.created_at.slice(0, 10) : undefined;
+      const parts = [
+        'Public web link featured on Hacker News.',
+        points !== undefined ? `Points: ${points}.` : '',
+        comments !== undefined ? `Comments: ${comments}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `hn_${hit?.objectID ?? idx}`,
+        title,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 320),
+        publisher: 'Hacker News',
+        sourceType: 'web',
+        date,
+        citationCount: points,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchStackOverflow(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(
+    query
+  )}&site=stackoverflow&pagesize=3`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  const items = data?.items;
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item: any, idx: number): PublicKnowledgeRecord | null => {
+      const title = sanitizeSnippet(item?.title || '', 180);
+      const safeUrl = toSafeHttpUrl(item?.link, { blockPrivateHosts: true });
+      if (!title || !safeUrl) return null;
+      const tags = Array.isArray(item?.tags) ? item.tags.slice(0, 4).join(', ') : '';
+      const score = typeof item?.score === 'number' ? item.score : undefined;
+      const answered = item?.is_answered ? 'Answered.' : '';
+      const date =
+        typeof item?.last_activity_date === 'number'
+          ? new Date(item.last_activity_date * 1000).toISOString().slice(0, 10)
+          : undefined;
+      const parts = [
+        'Stack Overflow technical Q&A.',
+        answered,
+        tags ? `Tags: ${tags}.` : '',
+        score !== undefined ? `Score: ${score}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `so_${item?.question_id ?? idx}`,
+        title,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 320),
+        publisher: 'Stack Overflow',
+        sourceType: 'web',
+        date,
+        citationCount: score && score > 0 ? score : undefined,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchNpm(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(query)}&size=3`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  const objects = data?.objects;
+  if (!Array.isArray(objects)) return [];
+  return objects
+    .map((obj: any, idx: number): PublicKnowledgeRecord | null => {
+      const pkg = obj?.package || {};
+      const name = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+      if (!name) return null;
+      const safeUrl = toSafeHttpUrl(
+        pkg?.links?.npm || `https://www.npmjs.com/package/${encodeURIComponent(name)}`,
+        { blockPrivateHosts: true }
+      );
+      if (!safeUrl) return null;
+      const version = typeof pkg.version === 'string' ? pkg.version : '';
+      const desc = typeof pkg.description === 'string' ? pkg.description : '';
+      const date = typeof pkg.date === 'string' ? pkg.date.slice(0, 10) : undefined;
+      const parts = [
+        desc || 'Open-source npm package.',
+        version ? `Version: ${version}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `npm_${idx}_${name}`,
+        title: `${name}${version ? ` (v${version})` : ''} — npm`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 340),
+        publisher: 'npm',
+        sourceType: 'open_source',
+        date,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchGitLabRepos(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://gitlab.com/api/v4/projects?search=${encodeURIComponent(query)}&order_by=star_count&sort=desc&per_page=4`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((repo: any, idx: number): PublicKnowledgeRecord | null => {
+      const fullName = typeof repo?.path_with_namespace === 'string' ? repo.path_with_namespace.trim() : '';
+      const safeUrl = toSafeHttpUrl(repo?.web_url, { blockPrivateHosts: true });
+      if (!fullName || !safeUrl) return null;
+      const desc = typeof repo?.description === 'string' ? repo.description : '';
+      const stars = typeof repo?.star_count === 'number' ? repo.star_count : undefined;
+      const updated = typeof repo?.last_activity_at === 'string' ? repo.last_activity_at.slice(0, 10) : undefined;
+      const parts = [
+        desc || 'Open-source GitLab repository.',
+        stars !== undefined ? `Stars: ${stars.toLocaleString('en-US')}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `gl_repo_${repo?.id ?? idx}`,
+        title: `${fullName} — GitLab`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 360),
+        publisher: 'GitLab',
+        sourceType: 'open_source',
+        date: updated,
+        citationCount: stars,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchCratesIo(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://crates.io/api/v1/crates?q=${encodeURIComponent(query)}&per_page=3`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  const items = data?.crates;
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((crate: any, idx: number): PublicKnowledgeRecord | null => {
+      const name = typeof crate?.name === 'string' ? crate.name.trim() : '';
+      if (!name) return null;
+      const safeUrl = toSafeHttpUrl(`https://crates.io/crates/${encodeURIComponent(name)}`, {
+        blockPrivateHosts: true,
+      });
+      if (!safeUrl) return null;
+      const version = typeof crate?.max_version === 'string' ? crate.max_version : '';
+      const downloads = typeof crate?.downloads === 'number' ? crate.downloads : undefined;
+      const desc = typeof crate?.description === 'string' ? crate.description : '';
+      const updated = typeof crate?.updated_at === 'string' ? crate.updated_at.slice(0, 10) : undefined;
+      const parts = [
+        desc || 'Open-source Rust crate on crates.io.',
+        version ? `Version: ${version}.` : '',
+        downloads !== undefined ? `Downloads: ${downloads.toLocaleString('en-US')}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `crate_${idx}_${name}`,
+        title: `${name}${version ? ` (v${version})` : ''} — crates.io`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 340),
+        publisher: 'crates.io',
+        sourceType: 'open_source',
+        date: updated,
+        citationCount: downloads,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchDockerHub(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  const url = `https://hub.docker.com/v2/search/repositories/?query=${encodeURIComponent(query)}&page_size=3`;
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
+  const items = data?.results;
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((repo: any, idx: number): PublicKnowledgeRecord | null => {
+      const name = typeof repo?.repo_name === 'string' ? repo.repo_name.trim() : '';
+      if (!name) return null;
+      const path = repo?.is_official ? `_/${encodeURIComponent(name)}` : `r/${name.split('/').map(encodeURIComponent).join('/')}`;
+      const safeUrl = toSafeHttpUrl(`https://hub.docker.com/${path}`, { blockPrivateHosts: true });
+      if (!safeUrl) return null;
+      const stars = typeof repo?.star_count === 'number' ? repo.star_count : undefined;
+      const desc = typeof repo?.short_description === 'string' ? repo.short_description : '';
+      const parts = [
+        desc || 'Public container image on Docker Hub.',
+        repo?.is_official ? 'Official image.' : '',
+        stars !== undefined ? `Stars: ${stars.toLocaleString('en-US')}.` : '',
+      ].filter(Boolean);
+      return {
+        id: `dh_${idx}_${name}`,
+        title: `${name} — Docker Hub`,
+        url: safeUrl,
+        snippet: sanitizeSnippet(parts.join(' '), 340),
+        publisher: 'Docker Hub',
+        sourceType: 'open_source',
+        citationCount: stars,
+        relevanceScore: 0,
+      };
+    })
+    .filter((r): r is PublicKnowledgeRecord => r !== null);
+}
+
+async function searchOpenAlex(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://api.openalex.org/works?search=${encodeURIComponent(
     query
   )}&per-page=4&select=id,doi,title,publication_date,abstract_inverted_index,primary_location,cited_by_count,authorships`;
-  const data = await fetchJsonWithGuard(url);
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
   const items = data?.results;
   if (!Array.isArray(items)) return [];
 
@@ -638,11 +1455,11 @@ async function searchOpenAlex(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchCrossRef(query: string): Promise<PublicKnowledgeRecord[]> {
+async function searchCrossRef(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://api.crossref.org/works?query=${encodeURIComponent(
     query
   )}&rows=4&select=DOI,title,publisher,issued,URL,container-title,is-referenced-by-count`;
-  const data = await fetchJsonWithGuard(url);
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
   const items = data?.message?.items;
   if (!Array.isArray(items)) return [];
 
@@ -695,11 +1512,11 @@ async function searchCrossRef(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchFederalRegister(query: string): Promise<PublicKnowledgeRecord[]> {
+async function searchFederalRegister(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://www.federalregister.gov/api/v1/documents.json?conditions[term]=${encodeURIComponent(
     query
   )}&per_page=4&order=relevance`;
-  const data = await fetchJsonWithGuard(url);
+  const data = await fetchJsonWithGuard(url, undefined, timeoutMs);
   const items = data?.results;
   if (!Array.isArray(items)) return [];
 
@@ -718,10 +1535,7 @@ async function searchFederalRegister(query: string): Promise<PublicKnowledgeReco
         : '';
       const docType = typeof item?.type === 'string' ? item.type : 'Public Notice';
       const abstractText = sanitizeSnippet(item?.abstract || '', 380);
-      const snippet = [
-        `${docType}${agencies ? ` by ${agencies}` : ''}.`,
-        abstractText,
-      ]
+      const snippet = [`${docType}${agencies ? ` by ${agencies}` : ''}.`, abstractText]
         .filter(Boolean)
         .join(' ');
 
@@ -739,13 +1553,15 @@ async function searchFederalRegister(query: string): Promise<PublicKnowledgeReco
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchSecEdgar(query: string): Promise<PublicKnowledgeRecord[]> {
+async function searchSecEdgar(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
   const url = `https://efts.sec.gov/LATEST/search-index?q=${encodeURIComponent(
     query
   )}&forms=10-K,10-Q,8-K,DEF%2014A&from=0&size=4`;
-  const data = await fetchJsonWithGuard(url, {
-    'User-Agent': 'NEXUS-AI-Research public-records@nexus-workspace.local',
-  });
+  const data = await fetchJsonWithGuard(
+    url,
+    { 'User-Agent': 'NEXUS-AI-Research public-records@nexus-workspace.local' },
+    timeoutMs
+  );
   const hits = data?.hits?.hits;
   if (!Array.isArray(hits)) return [];
 
@@ -783,25 +1599,28 @@ async function searchSecEdgar(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-async function searchGitHubUsersOnce(q: string): Promise<any[]> {
+async function searchGitHubUsersOnce(q: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<any[]> {
   const url = `https://api.github.com/search/users?q=${encodeURIComponent(q)}&per_page=3`;
-  const data = await fetchJsonWithGuard(url, {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': USER_AGENT,
-  });
+  const data = await fetchJsonWithGuard(
+    url,
+    {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': USER_AGENT,
+    },
+    timeoutMs
+  );
   return Array.isArray(data?.items) ? data.items : [];
 }
 
-async function searchGitHub(query: string): Promise<PublicKnowledgeRecord[]> {
-  let items = await searchGitHubUsersOnce(query);
+async function searchGitHub(query: string, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<PublicKnowledgeRecord[]> {
+  let items = await searchGitHubUsersOnce(query, timeoutMs);
 
-  // Relax long 4+ word names once to trailing 3 words (e.g. full legal name -> commonly listed name)
   if (items.length === 0) {
     const words = query.trim().split(/\s+/).filter(Boolean);
     if (words.length >= 4) {
       const relaxed = words.slice(-3).join(' ');
       if (relaxed.length >= 4) {
-        items = await searchGitHubUsersOnce(relaxed);
+        items = await searchGitHubUsersOnce(relaxed, timeoutMs);
       }
     }
   }
@@ -815,13 +1634,13 @@ async function searchGitHub(query: string): Promise<PublicKnowledgeRecord[]> {
       const safeHtmlUrl = toSafeHttpUrl(item?.html_url, { blockPrivateHosts: true });
       if (!login || !safeHtmlUrl) return null;
 
-      // Fetch public profile fields only (never private emails)
       const profile = await fetchJsonWithGuard(
         `https://api.github.com/users/${encodeURIComponent(login)}`,
         {
           Accept: 'application/vnd.github+json',
           'User-Agent': USER_AGENT,
-        }
+        },
+        timeoutMs
       );
 
       const displayName =
@@ -831,10 +1650,8 @@ async function searchGitHub(query: string): Promise<PublicKnowledgeRecord[]> {
       const bio = typeof profile?.bio === 'string' ? sanitizeSnippet(profile.bio, 220) : '';
       const company = typeof profile?.company === 'string' ? sanitizeSnippet(profile.company, 80) : '';
       const location = typeof profile?.location === 'string' ? sanitizeSnippet(profile.location, 80) : '';
-      const publicRepos =
-        typeof profile?.public_repos === 'number' ? profile.public_repos : undefined;
-      const followers =
-        typeof profile?.followers === 'number' ? profile.followers : undefined;
+      const publicRepos = typeof profile?.public_repos === 'number' ? profile.public_repos : undefined;
+      const followers = typeof profile?.followers === 'number' ? profile.followers : undefined;
       const blog =
         typeof profile?.blog === 'string' && profile.blog.trim()
           ? toSafeHttpUrl(profile.blog.trim(), { blockPrivateHosts: true })
@@ -874,7 +1691,10 @@ async function searchGitHub(query: string): Promise<PublicKnowledgeRecord[]> {
     .filter((r): r is PublicKnowledgeRecord => r !== null);
 }
 
-const SOURCE_RUNNERS: Record<PublicApiSourceId, (q: string) => Promise<PublicKnowledgeRecord[]>> = {
+const SOURCE_RUNNERS: Record<
+  PublicApiSourceId,
+  (q: string, timeoutMs: number) => Promise<PublicKnowledgeRecord[]>
+> = {
   wikipedia: searchWikipedia,
   wikidata: searchWikidata,
   openalex: searchOpenAlex,
@@ -882,6 +1702,19 @@ const SOURCE_RUNNERS: Record<PublicApiSourceId, (q: string) => Promise<PublicKno
   federal_register: searchFederalRegister,
   sec_edgar: searchSecEdgar,
   github: searchGitHub,
+  github_repos: searchGitHubRepos,
+  gitlab_repos: searchGitLabRepos,
+  ddg_instant: searchDuckDuckGoInstant,
+  google_news: searchGoogleNews,
+  bing_news: searchBingNews,
+  huggingface_models: searchHuggingFaceModels,
+  huggingface_datasets: searchHuggingFaceDatasets,
+  arxiv: searchArxiv,
+  hacker_news: searchHackerNews,
+  stackoverflow: searchStackOverflow,
+  npm: searchNpm,
+  crates_io: searchCratesIo,
+  docker_hub: searchDockerHub,
 };
 
 const SOURCE_LABELS: Record<PublicApiSourceId, string> = {
@@ -891,17 +1724,251 @@ const SOURCE_LABELS: Record<PublicApiSourceId, string> = {
   crossref: 'CrossRef',
   federal_register: 'Federal Register',
   sec_edgar: 'SEC EDGAR',
-  github: 'GitHub',
+  github: 'GitHub Profiles',
+  github_repos: 'GitHub Repos',
+  gitlab_repos: 'GitLab Repos',
+  ddg_instant: 'DuckDuckGo',
+  google_news: 'Google News',
+  bing_news: 'Bing News',
+  huggingface_models: 'Hugging Face Models',
+  huggingface_datasets: 'Hugging Face Datasets',
+  arxiv: 'arXiv',
+  hacker_news: 'Hacker News',
+  stackoverflow: 'Stack Overflow',
+  npm: 'npm Registry',
+  crates_io: 'crates.io',
+  docker_hub: 'Docker Hub',
 };
 
+// Lightweight per-provider failure circuit breaker so a temporarily failing provider never slows down chat synthesis
+const providerHealth = new Map<PublicApiSourceId, { consecutiveFailures: number; skipUntil: number }>();
+const PROVIDER_FAIL_THRESHOLD = 4;
+const PROVIDER_COOLDOWN_MS = 60_000;
+
+const PUBLIC_CACHE_TTL_MS = 3 * 60_000;
+const PUBLIC_CACHE_MAX_ENTRIES = 100;
+const PAGE_CACHE_TTL_MS = 5 * 60_000;
+const PAGE_CACHE_MAX_ENTRIES = 60;
+const publicQueryCache = new Map<string, { expiresAt: number; bundle: PublicKnowledgeBundle }>();
+const pageExcerptCache = new Map<string, { expiresAt: number; excerpt: string }>();
+
+function isReadablePublicPageUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Skip opaque API/redirect endpoints that don't render readable prose
+    if (
+      host === 'news.google.com' ||
+      host === 'api.openalex.org' ||
+      host === 'api.github.com' ||
+      host === 'api.crossref.org' ||
+      host === 'www.wikidata.org'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchPublicPageExcerpt(url: string, timeoutMs = PAGE_READ_TIMEOUT_MS): Promise<string | null> {
+  const safeUrl = toSafeHttpUrl(url, { blockPrivateHosts: true });
+  if (!safeUrl || !isReadablePublicPageUrl(safeUrl)) return null;
+  const cacheKey = canonicalizeUrlKey(safeUrl);
+  const cached = pageExcerptCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.excerpt;
+  }
+
+  const res = await fetchTextWithGuard(safeUrl, {
+    timeoutMs,
+    maxBytes: MAX_PAGE_BYTES,
+    accept: 'text/html, text/plain;q=0.9',
+    allowContentTypes: ['text/html', 'text/plain'],
+  });
+  if (!res) return null;
+
+  const excerpt = extractReadableTextFromHtml(res.text, MAX_PAGE_EXCERPT_CHARS);
+  if (!excerpt || excerpt.length < 80) return null;
+
+  if (pageExcerptCache.size >= PAGE_CACHE_MAX_ENTRIES) {
+    const oldest = pageExcerptCache.keys().next().value;
+    if (oldest) pageExcerptCache.delete(oldest);
+  }
+  pageExcerptCache.set(cacheKey, { expiresAt: Date.now() + PAGE_CACHE_TTL_MS, excerpt });
+  return excerpt;
+}
+
+async function enrichWithPageReads(
+  ranked: PublicKnowledgeRecord[],
+  explicitUrls: string[],
+  timeoutMs = PAGE_READ_TIMEOUT_MS
+): Promise<{ records: PublicKnowledgeRecord[]; pagesRead: number }> {
+  const updated = [...ranked];
+  const seenKeys = new Set<string>();
+  const targets: Array<{ url: string; recordIdx?: number; title?: string }> = [];
+
+  // Prioritize explicit user-pasted HTTPS URLs first
+  for (const url of explicitUrls) {
+    const key = canonicalizeUrlKey(url);
+    if (seenKeys.has(key) || !isReadablePublicPageUrl(url)) continue;
+    seenKeys.add(key);
+    const idx = updated.findIndex((r) => canonicalizeUrlKey(r.url) === key);
+    targets.push({ url, recordIdx: idx >= 0 ? idx : undefined });
+    if (targets.length >= MAX_PAGES_TO_READ) break;
+  }
+
+  // Fill remaining slots with top-ranked readable result pages
+  for (let i = 0; i < updated.length && targets.length < MAX_PAGES_TO_READ; i++) {
+    const rec = updated[i];
+    const key = canonicalizeUrlKey(rec.url);
+    if (seenKeys.has(key) || !isReadablePublicPageUrl(rec.url)) continue;
+    seenKeys.add(key);
+    targets.push({ url: rec.url, recordIdx: i });
+  }
+
+  if (targets.length === 0) {
+    return { records: updated, pagesRead: 0 };
+  }
+
+  const fetched = await Promise.allSettled(
+    targets.map(async (t) => ({
+      target: t,
+      excerpt: await fetchPublicPageExcerpt(t.url, timeoutMs),
+    }))
+  );
+
+  let pagesRead = 0;
+  for (const item of fetched) {
+    if (item.status !== 'fulfilled' || !item.value.excerpt) continue;
+    pagesRead += 1;
+    const { target, excerpt } = item.value;
+    if (typeof target.recordIdx === 'number') {
+      updated[target.recordIdx] = {
+        ...updated[target.recordIdx],
+        pageRead: true,
+        pageExcerpt: excerpt,
+      };
+    } else {
+      let host = 'Web Page';
+      try {
+        host = new URL(target.url).hostname.replace(/^www\./, '');
+      } catch {
+        // ignore
+      }
+      updated.unshift({
+        id: `url_${pagesRead}`,
+        title: `Linked Public Page (${host})`,
+        url: target.url,
+        snippet: excerpt.slice(0, 260),
+        publisher: host,
+        sourceType: 'web',
+        relevanceScore: 95,
+        pageRead: true,
+        pageExcerpt: excerpt,
+      });
+    }
+  }
+
+  return { records: updated.slice(0, MAX_RECORDS_RETURNED + 2), pagesRead };
+}
+
+async function runSourceBatch(
+  sourceIds: PublicApiSourceId[],
+  queries: string[],
+  timeoutMs: number
+): Promise<{
+  rawRecords: PublicKnowledgeRecord[];
+  sourcesSucceeded: string[];
+  dispatched: number;
+  succeeded: number;
+  emptyOrFailed: number;
+}> {
+  const now = Date.now();
+  const activeSources = sourceIds.filter((id) => {
+    const state = providerHealth.get(id);
+    return !state || now >= state.skipUntil;
+  });
+  const targets = activeSources.length > 0 ? activeSources : sourceIds;
+  const jobs: Array<{ id: PublicApiSourceId; q: string }> = [];
+  for (const q of queries) {
+    for (const id of targets) {
+      jobs.push({ id, q });
+    }
+  }
+
+  const settled = await Promise.allSettled(
+    jobs.map(async ({ id, q }) => ({
+      id,
+      records: await SOURCE_RUNNERS[id](q, timeoutMs),
+    }))
+  );
+
+  const rawRecords: PublicKnowledgeRecord[] = [];
+  const succeededSet = new Set<string>();
+  let succeeded = 0;
+  let emptyOrFailed = 0;
+
+  for (let i = 0; i < settled.length; i++) {
+    const res = settled[i];
+    const jobId = jobs[i].id;
+    if (res.status === 'fulfilled' && res.value.records.length > 0) {
+      succeeded += 1;
+      succeededSet.add(SOURCE_LABELS[res.value.id]);
+      rawRecords.push(...res.value.records);
+      providerHealth.delete(jobId);
+    } else {
+      emptyOrFailed += 1;
+      if (res.status === 'rejected') {
+        const prev = providerHealth.get(jobId) || { consecutiveFailures: 0, skipUntil: 0 };
+        const nextCount = prev.consecutiveFailures + 1;
+        providerHealth.set(jobId, {
+          consecutiveFailures: nextCount,
+          skipUntil: nextCount >= PROVIDER_FAIL_THRESHOLD ? Date.now() + PROVIDER_COOLDOWN_MS : 0,
+        });
+      }
+    }
+  }
+
+  return {
+    rawRecords,
+    sourcesSucceeded: Array.from(succeededSet),
+    dispatched: jobs.length,
+    succeeded,
+    emptyOrFailed,
+  };
+}
+
 /**
- * Search multiple publicly available, key-free open record & knowledge sources in parallel,
- * rank results by relevance to the user's question, and return bounded untrusted context + citations.
+ * Dispatch parallel public web searches simultaneously across multiple search providers,
+ * news engines, academic indexes, and open-source directories (including sub-queries for
+ * comparative prompts), broaden & retry once if weak, safely read top 2–3 public result
+ * pages, and return bounded untrusted context + deduplicated citations.
  */
-export async function searchPublicKnowledge(rawUserText: string): Promise<PublicKnowledgeBundle> {
+export async function searchPublicKnowledge(
+  rawUserText: string,
+  options?: {
+    timeoutMs?: number;
+    includePageReads?: boolean;
+    maxSubQueries?: number;
+    maxProviders?: number;
+  }
+): Promise<PublicKnowledgeBundle> {
   const start = Date.now();
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(800, Math.min(8000, Math.floor(options.timeoutMs)))
+      : DEFAULT_TIMEOUT_MS;
+  const includePageReads = options?.includePageReads ?? true;
+  const maxSubQueries = options?.maxSubQueries ?? 3;
+  const maxProviders = options?.maxProviders ?? 20;
+
   const query = extractPublicSearchQuery(rawUserText);
-  if (!query || query.length < 3) {
+  const explicitUrls = extractExplicitHttpsUrls(rawUserText);
+
+  if ((!query || query.length < 3) && explicitUrls.length === 0) {
     return {
       query: '',
       records: [],
@@ -910,51 +1977,125 @@ export async function searchPublicKnowledge(rawUserText: string): Promise<Public
       contextText: '',
       citations: [],
       durationMs: Date.now() - start,
+      pagesRead: 0,
+      subQueries: [],
+      providerStats: { dispatched: 0, succeeded: 0, emptyOrFailed: 0 },
     };
   }
 
-  const selected = selectPublicSources(query, rawUserText);
-  const sourcesQueried = selected.map((id) => SOURCE_LABELS[id]);
-  const settled = await Promise.allSettled(
-    selected.map(async (id) => ({
-      id,
-      records: await SOURCE_RUNNERS[id](query),
-    }))
-  );
+  const subQueries = query.length >= 3 ? buildParallelSubQueries(rawUserText, query, maxSubQueries) : [];
+  const selectedAll = query.length >= 3 ? selectPublicSources(query, rawUserText) : [];
+  const selected = selectedAll.slice(0, Math.max(1, maxProviders));
+  const cacheKey = `${selected.join(',')}::${subQueries.join('|')}::${includePageReads ? 'p1' : 'p0'}::${explicitUrls.join(',')}`;
+  const cached = publicQueryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ...cached.bundle, durationMs: Date.now() - start };
+  }
 
-  const rawRecords: PublicKnowledgeRecord[] = [];
-  const sourcesSucceeded: string[] = [];
+  const allQueriedLabels = new Set<string>(selected.map((id) => SOURCE_LABELS[id]));
+  const allSucceededLabels = new Set<string>();
+  let rawRecords: PublicKnowledgeRecord[] = [];
+  let broadenedRetry = false;
+  let broadenedQuery: string | undefined;
+  let totalDispatched = 0;
+  let totalSucceeded = 0;
+  let totalEmptyOrFailed = 0;
 
-  for (const res of settled) {
-    if (res.status === 'fulfilled' && res.value.records.length > 0) {
-      sourcesSucceeded.push(SOURCE_LABELS[res.value.id]);
-      rawRecords.push(...res.value.records);
+  if (selected.length > 0 && subQueries.length > 0) {
+    const firstPass = await runSourceBatch(selected, subQueries, timeoutMs);
+    rawRecords.push(...firstPass.rawRecords);
+    firstPass.sourcesSucceeded.forEach((s) => allSucceededLabels.add(s));
+    totalDispatched += firstPass.dispatched;
+    totalSucceeded += firstPass.succeeded;
+    totalEmptyOrFailed += firstPass.emptyOrFailed;
+
+    const firstRanked = rankAndDeduplicateRecords(rawRecords, query);
+    const maxFirstScore = firstRanked.length > 0 ? firstRanked[0].relevanceScore : 0;
+
+    // Automatic single broadened retry when initial pass returns zero or weak results
+    if (firstRanked.length === 0 || maxFirstScore < 38) {
+      const broader = buildBroadenedQuery(query);
+      if (broader) {
+        broadenedRetry = true;
+        broadenedQuery = broader;
+        const retrySources: PublicApiSourceId[] = Array.from(
+          new Set<PublicApiSourceId>([
+            ...selected.slice(0, 4),
+            'google_news',
+            'bing_news',
+            'hacker_news',
+            'github_repos',
+            'gitlab_repos',
+            'wikipedia',
+          ])
+        ).slice(0, Math.max(4, maxProviders));
+        retrySources.forEach((id) => allQueriedLabels.add(SOURCE_LABELS[id]));
+        const secondPass = await runSourceBatch(retrySources, [broader], Math.min(timeoutMs, 3500));
+        rawRecords.push(...secondPass.rawRecords);
+        secondPass.sourcesSucceeded.forEach((s) => allSucceededLabels.add(s));
+        totalDispatched += secondPass.dispatched;
+        totalSucceeded += secondPass.succeeded;
+        totalEmptyOrFailed += secondPass.emptyOrFailed;
+      }
     }
   }
 
-  const allRanked = rankAndDeduplicateRecords(rawRecords, query);
+  const rankQuery = broadenedQuery && rawRecords.length > 0 ? `${query} ${broadenedQuery}`.trim() : query;
+  const allRanked = rankAndDeduplicateRecords(rawRecords, rankQuery);
   const hasStrongMatch = allRanked.some((r) => r.relevanceScore >= 40);
-  const ranked = hasStrongMatch
-    ? allRanked.filter((r) => r.relevanceScore >= 20)
-    : allRanked;
-  const contextText = formatPublicKnowledgeContext(query, ranked);
+  let ranked = hasStrongMatch ? allRanked.filter((r) => r.relevanceScore >= 20) : allRanked;
+
+  let pagesRead = 0;
+  if (includePageReads && (ranked.length > 0 || explicitUrls.length > 0)) {
+    const enriched = await enrichWithPageReads(
+      ranked,
+      explicitUrls,
+      Math.min(PAGE_READ_TIMEOUT_MS, timeoutMs)
+    );
+    ranked = enriched.records;
+    pagesRead = enriched.pagesRead;
+  }
+
+  const contextText = formatPublicKnowledgeContext(query || explicitUrls[0] || '', ranked);
   const citations: CitationMetadata[] = ranked.map((r) => ({
     url: r.url,
     title: r.title,
     sourceType: r.sourceType,
     publisher: r.publisher,
     ...(r.date ? { date: r.date } : {}),
-    ...(r.snippet ? { snippet: r.snippet.slice(0, 220) } : {}),
+    ...(r.snippet ? { snippet: r.snippet.slice(0, 240) } : {}),
     relevanceScore: r.relevanceScore,
+    ...(r.pageRead ? { pageRead: true } : {}),
   }));
 
-  return {
+  const bundle: PublicKnowledgeBundle = {
     query,
     records: ranked,
-    sourcesQueried,
-    sourcesSucceeded,
+    sourcesQueried: Array.from(allQueriedLabels),
+    sourcesSucceeded: Array.from(allSucceededLabels),
     contextText,
     citations,
     durationMs: Date.now() - start,
+    ...(broadenedRetry ? { broadenedRetry, broadenedQuery } : {}),
+    pagesRead,
+    subQueries,
+    providerStats: {
+      dispatched: totalDispatched,
+      succeeded: totalSucceeded,
+      emptyOrFailed: totalEmptyOrFailed,
+    },
   };
+
+  if (ranked.length > 0) {
+    if (publicQueryCache.size >= PUBLIC_CACHE_MAX_ENTRIES) {
+      const oldestKey = publicQueryCache.keys().next().value;
+      if (oldestKey) publicQueryCache.delete(oldestKey);
+    }
+    publicQueryCache.set(cacheKey, {
+      expiresAt: Date.now() + PUBLIC_CACHE_TTL_MS,
+      bundle,
+    });
+  }
+
+  return bundle;
 }
