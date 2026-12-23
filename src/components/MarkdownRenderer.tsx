@@ -210,12 +210,12 @@ function runJavaScriptInSandbox(code: string, timeoutMs = 2000): Promise<{ ok: b
       return;
     }
 
-    const nonceBytes = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(nonceBytes);
-    } else {
-      for (let i = 0; i < nonceBytes.length; i++) nonceBytes[i] = Math.floor(Math.random() * 256);
+    if (typeof globalThis.crypto === 'undefined' || typeof globalThis.crypto.getRandomValues !== 'function') {
+      resolve({ ok: false, logs: [], error: 'Secure random generator unavailable in this browser.' });
+      return;
     }
+    const nonceBytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(nonceBytes);
     const nonce = Array.from(nonceBytes, (b) => b.toString(16).padStart(2, '0')).join('');
 
     const iframe = document.createElement('iframe');
@@ -354,7 +354,7 @@ const CodeBlockView: React.FC<{
     const cleanName = sanitizeFilename(filename || 'nexus-visual-concept.svg', 'nexus-visual-concept');
     a.download = cleanName.endsWith('.svg') ? cleanName : `${cleanName}.svg`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleSave = () => {

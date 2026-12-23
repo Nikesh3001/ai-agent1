@@ -40,6 +40,7 @@ import {
   type CitationMetadata,
 } from './server/publicKnowledge.ts';
 import {
+  buildNvidiaFallbackMessages,
   completeWithNvidia,
   isNvidiaConfigured,
   shouldUseNvidiaFallback,
@@ -1208,7 +1209,8 @@ export function createApiApp(): express.Express {
   // --- Verification Engine ---
   app.post('/api/verify', heavyLimiter, aiConcurrencyGuard, mediumJson, async (req, res) => {
     const ai = getGeminiClient();
-    if (!ai) {
+    const nvidiaReady = isNvidiaConfigured();
+    if (!ai && !nvidiaReady) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
         code: 'MISSING_API_KEY',
@@ -1258,6 +1260,12 @@ export function createApiApp(): express.Express {
     }
 
     try {
+      if (!ai) {
+        throw Object.assign(new Error('Gemini API key not configured.'), {
+          code: 'MISSING_API_KEY',
+          status: 503,
+        });
+      }
       let activeVerifyModel = verifyModel;
       let interaction: any;
       const createVerifyRequest = (model: string, withSearchTools: boolean) =>
@@ -1809,10 +1817,7 @@ export function createApiApp(): express.Express {
       } catch (err) {
         if (shouldUseNvidiaFallback(err)) {
           try {
-            const nvidiaMessages = modelMessages.map((m) => ({
-              role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
-              content: m.content,
-            }));
+            const nvidiaMessages = buildNvidiaFallbackMessages(modelMessages, secEval.nonceTag);
             const nvResult = await completeWithNvidia({
               systemInstruction,
               messages: nvidiaMessages,
@@ -2203,10 +2208,7 @@ export function createApiApp(): express.Express {
           sendEvent('thought', {
             text: '[Routing] Primary Gemini service rate-limited or unavailable; switching to NVIDIA NIM fallback.\n',
           });
-          const nvidiaMessages = safeMessages.map((m) => ({
-            role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
-            content: m.content,
-          }));
+          const nvidiaMessages = buildNvidiaFallbackMessages(modelMessages, secEval.nonceTag);
           const nvBuffers = new Map<number, string>();
           const nvAbort = new AbortController();
           res.once('close', () => {
@@ -2317,7 +2319,8 @@ export function createApiApp(): express.Express {
   // --- Agent Planner & Step Execution (Strict Allowlist & Delimiter Hardening) ---
   app.post('/api/agent/plan', heavyLimiter, aiConcurrencyGuard, tinyJson, async (req, res) => {
     const ai = getGeminiClient();
-    if (!ai) {
+    const nvidiaReady = isNvidiaConfigured();
+    if (!ai && !nvidiaReady) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
       });
@@ -2365,6 +2368,12 @@ export function createApiApp(): express.Express {
     }
 
     try {
+      if (!ai) {
+        throw Object.assign(new Error('Gemini API key not configured.'), {
+          code: 'MISSING_API_KEY',
+          status: 503,
+        });
+      }
       let activePlanModel = planModel;
       const createPlanRequest = (model: string) =>
         withTimeout(
@@ -2504,7 +2513,8 @@ export function createApiApp(): express.Express {
 
   app.post('/api/agent/step', heavyLimiter, aiConcurrencyGuard, mediumJson, async (req, res) => {
     const ai = getGeminiClient();
-    if (!ai) {
+    const nvidiaReady = isNvidiaConfigured();
+    if (!ai && !nvidiaReady) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
       });
@@ -2627,6 +2637,13 @@ export function createApiApp(): express.Express {
     let useSearchToolsForStep = useSearch;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (!ai) {
+        lastError = Object.assign(new Error('Gemini API key not configured.'), {
+          code: 'MISSING_API_KEY',
+          status: 503,
+        });
+        break;
+      }
       try {
         const tools: Array<Record<string, unknown>> =
           useSearchToolsForStep && allowUrlContext

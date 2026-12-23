@@ -649,6 +649,8 @@ export default function App() {
               timestamp: formatCurrentTime(),
               modelLabel: activeModelObj.label,
               toolUsed,
+            }).catch((syncErr) => {
+              console.error('Cloud message sync notice:', syncErr);
             });
           }
           return accumulatedText;
@@ -659,72 +661,128 @@ export default function App() {
 
         const decoder = new TextDecoder();
         let buffer = '';
+        let rafId: number | null = null;
+        let pendingDeltaCommit = false;
+        let pendingThoughtCommit = false;
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+        const flushStreamUi = () => {
+          rafId = null;
+          if (!pendingDeltaCommit && !pendingThoughtCommit) return;
+          const patch: Partial<ChatMessage> = { isStreaming: true };
+          if (pendingDeltaCommit) {
+            patch.content = accumulatedText;
+            pendingDeltaCommit = false;
+          }
+          if (pendingThoughtCommit) {
+            patch.thoughts = accumulatedThoughts;
+            pendingThoughtCommit = false;
+          }
+          updateAssistantMsg(patch);
+        };
 
-          const events = buffer.split('\n\n');
-          buffer = events.pop() || '';
+        const scheduleStreamUi = (kind: 'delta' | 'thought') => {
+          if (kind === 'delta') pendingDeltaCommit = true;
+          else pendingThoughtCommit = true;
+          if (rafId !== null) return;
+          if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            rafId = window.requestAnimationFrame(flushStreamUi);
+          } else {
+            flushStreamUi();
+          }
+        };
 
-          for (const rawEvent of events) {
-            const lines = rawEvent.split('\n');
-            let eventName = 'message';
-            let dataStr = '';
+        const cancelPendingStreamUi = () => {
+          if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          pendingDeltaCommit = false;
+          pendingThoughtCommit = false;
+        };
 
-            for (const line of lines) {
-              if (line.startsWith('event:')) {
-                eventName = line.slice(6).trim();
-              } else if (line.startsWith('data:')) {
-                dataStr += line.slice(5).trim();
-              }
-            }
+        const processRawEvent = (rawEvent: string) => {
+          const lines = rawEvent.split('\n');
+          let eventName = 'message';
+          let dataStr = '';
 
-            if (!dataStr) continue;
-            let parsed: any;
-            try {
-              parsed = JSON.parse(dataStr);
-            } catch {
-              continue;
-            }
-
-            if (eventName === 'delta' && parsed.text) {
-              accumulatedText += parsed.text;
-              updateAssistantMsg({ content: accumulatedText, isStreaming: true });
-              onStreamDelta?.(accumulatedText);
-            } else if (eventName === 'replace_content' && typeof parsed.text === 'string') {
-              accumulatedText = parsed.text;
-              updateAssistantMsg({ content: accumulatedText, isStreaming: true });
-              onStreamDelta?.(accumulatedText);
-            } else if (eventName === 'security' && parsed.report) {
-              collectedSecurityReport = parsed.report as SecurityPipelineReport;
-              updateAssistantMsg({ securityReport: collectedSecurityReport });
-            } else if (eventName === 'thought' && parsed.text) {
-              accumulatedThoughts += parsed.text;
-              updateAssistantMsg({ thoughts: accumulatedThoughts, isStreaming: true });
-            } else if (eventName === 'citations' && Array.isArray(parsed.sources)) {
-              collectedCitations = parsed.sources;
-              updateAssistantMsg({ citations: collectedCitations });
-            } else if (eventName === 'usage') {
-              if (parsed.usage) {
-                setTokenUsage(parsed.usage as TokenUsageSnapshot);
-              }
-              if (parsed.transaction) {
-                const tx = parsed.transaction;
-                collectedMessageUsage = {
-                  inputTokens: tx.inputTokens,
-                  outputTokens: tx.outputTokens,
-                  thoughtTokens: tx.thoughtTokens,
-                  totalTokens: tx.totalTokens,
-                  source: tx.source,
-                  model: tx.model,
-                };
-              }
-            } else if (eventName === 'error') {
-              throw new Error(parsed.error || 'Upstream Gemini streaming error.');
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataStr += line.slice(5).trim();
             }
           }
+
+          if (!dataStr) return;
+          let parsed: any;
+          try {
+            parsed = JSON.parse(dataStr);
+          } catch {
+            return;
+          }
+
+          if (eventName === 'delta' && parsed.text) {
+            accumulatedText += parsed.text;
+            scheduleStreamUi('delta');
+            // Keep voice synthesis callbacks immediate without waiting for animation frame
+            onStreamDelta?.(accumulatedText);
+          } else if (eventName === 'replace_content' && typeof parsed.text === 'string') {
+            accumulatedText = parsed.text;
+            scheduleStreamUi('delta');
+            onStreamDelta?.(accumulatedText);
+          } else if (eventName === 'security' && parsed.report) {
+            collectedSecurityReport = parsed.report as SecurityPipelineReport;
+            updateAssistantMsg({ securityReport: collectedSecurityReport });
+          } else if (eventName === 'thought' && parsed.text) {
+            accumulatedThoughts += parsed.text;
+            scheduleStreamUi('thought');
+          } else if (eventName === 'citations' && Array.isArray(parsed.sources)) {
+            collectedCitations = parsed.sources;
+            updateAssistantMsg({ citations: collectedCitations });
+          } else if (eventName === 'usage') {
+            if (parsed.usage) {
+              setTokenUsage(parsed.usage as TokenUsageSnapshot);
+            }
+            if (parsed.transaction) {
+              const tx = parsed.transaction;
+              collectedMessageUsage = {
+                inputTokens: tx.inputTokens,
+                outputTokens: tx.outputTokens,
+                thoughtTokens: tx.thoughtTokens,
+                totalTokens: tx.totalTokens,
+                source: tx.source,
+                model: tx.model,
+              };
+            }
+          } else if (eventName === 'error') {
+            cancelPendingStreamUi();
+            throw new Error(parsed.error || 'Upstream Gemini streaming error.');
+          }
+        };
+
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const events = buffer.split('\n\n');
+            buffer = events.pop() || '';
+
+            for (const rawEvent of events) {
+              processRawEvent(rawEvent);
+            }
+          }
+
+          // Flush final decoder bytes and any trailing event lacking a closing blank line
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const rawEvent of buffer.split('\n\n')) {
+              if (rawEvent.trim()) processRawEvent(rawEvent);
+            }
+          }
+        } finally {
+          cancelPendingStreamUi();
         }
 
         updateAssistantMsg({
@@ -745,20 +803,40 @@ export default function App() {
             timestamp: formatCurrentTime(),
             modelLabel: activeModelObj.label,
             toolUsed,
+          }).catch((syncErr) => {
+            console.error('Cloud message sync notice:', syncErr);
           });
         }
 
         return accumulatedText;
       } catch (err: any) {
         if (err?.name === 'AbortError') {
-          updateAssistantMsg({ isStreaming: false });
+          updateAssistantMsg({
+            ...(accumulatedText ? { content: accumulatedText } : {}),
+            ...(accumulatedThoughts ? { thoughts: accumulatedThoughts } : {}),
+            isStreaming: false,
+          });
+          if (cloudSyncUser && accumulatedText) {
+            void upsertCloudMessage(cloudSyncUser, convSnapshot, {
+              id: assistantMsgId,
+              role: 'assistant',
+              content: accumulatedText,
+              timestamp: formatCurrentTime(),
+              modelLabel: activeModelObj.label,
+              toolUsed,
+            }).catch((syncErr) => {
+              console.error('Cloud partial message sync notice:', syncErr);
+            });
+          }
           return accumulatedText;
         }
         updateAssistantMsg({
+          ...(accumulatedText ? { content: accumulatedText } : {}),
+          ...(accumulatedThoughts ? { thoughts: accumulatedThoughts } : {}),
           error: err?.message || 'Failed to generate response.',
           isStreaming: false,
         });
-        return '';
+        return accumulatedText;
       } finally {
         setIsStreaming(false);
         abortControllerRef.current = null;

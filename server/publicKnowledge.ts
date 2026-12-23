@@ -1,4 +1,6 @@
-import { toSafeHttpUrl } from '../src/utils/security.ts';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { isPrivateOrLoopbackHost, toSafeHttpUrl } from '../src/utils/security.ts';
 import { detectAndRedactSecrets } from '../src/utils/securityPipeline.ts';
 
 export type PublicSourceType =
@@ -728,6 +730,60 @@ export function mergeCitations(
   return Array.from(byKey.values()).slice(0, maxCount);
 }
 
+const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
+const DNS_CACHE_MAX_ENTRIES = 200;
+const dnsSafetyCache = new Map<string, { safe: boolean; expiresAt: number }>();
+
+type DnsLookupAllFn = (
+  hostname: string,
+  options: { all: true; verbatim: true }
+) => Promise<Array<{ address: string; family: number }>>;
+
+export async function verifyPublicDnsResolution(
+  urlStr: string,
+  lookupFn: DnsLookupAllFn = dnsLookup
+): Promise<boolean> {
+  let hostname: string;
+  try {
+    hostname = new URL(urlStr).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!hostname || isPrivateOrLoopbackHost(hostname)) return false;
+  // Raw IP literals were already validated by isPrivateOrLoopbackHost above.
+  if (isIP(hostname) !== 0) return true;
+
+  const isDefaultLookup = lookupFn === dnsLookup;
+  const now = Date.now();
+  if (isDefaultLookup) {
+    const cached = dnsSafetyCache.get(hostname);
+    if (cached && cached.expiresAt > now) {
+      return cached.safe;
+    }
+  }
+
+  let safe = false;
+  try {
+    const records = await lookupFn(hostname, { all: true, verbatim: true });
+    safe =
+      Array.isArray(records) &&
+      records.length > 0 &&
+      records.every((entry) => typeof entry?.address === 'string' && !isPrivateOrLoopbackHost(entry.address));
+  } catch {
+    // Fail closed if DNS resolution fails or cannot be verified
+    safe = false;
+  }
+
+  if (isDefaultLookup) {
+    if (dnsSafetyCache.size >= DNS_CACHE_MAX_ENTRIES) {
+      const oldestKey = dnsSafetyCache.keys().next().value;
+      if (oldestKey) dnsSafetyCache.delete(oldestKey);
+    }
+    dnsSafetyCache.set(hostname, { safe, expiresAt: now + DNS_CACHE_TTL_MS });
+  }
+  return safe;
+}
+
 async function fetchTextWithGuard(
   url: string,
   opts: {
@@ -749,6 +805,8 @@ async function fetchTextWithGuard(
     for (let hop = 0; hop <= 2; hop++) {
       const safeUrl = toSafeHttpUrl(currentUrl, { blockPrivateHosts: true });
       if (!safeUrl || !safeUrl.startsWith('https://')) return null;
+      const dnsSafe = await verifyPublicDnsResolution(safeUrl);
+      if (!dnsSafe) return null;
 
       res = await fetch(safeUrl, {
         method: 'GET',

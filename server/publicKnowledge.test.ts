@@ -14,6 +14,7 @@ import {
   rankAndDeduplicateRecords,
   selectPublicSources,
   shouldSearchPublicData,
+  verifyPublicDnsResolution,
   type PublicKnowledgeRecord,
 } from './publicKnowledge.ts';
 
@@ -400,3 +401,24 @@ test('rankAndDeduplicateRecords boosts URLs corroborated across independent prov
   assert.ok(ranked[0].relevanceScore > ranked[1].relevanceScore);
 });
 
+test('verifyPublicDnsResolution blocks domains resolving to private, loopback, or metadata IPs', async () => {
+  const toLoopback = async () => [{ address: '127.0.0.1', family: 4 }];
+  const toMetadata = async () => [{ address: '169.254.169.254', family: 4 }];
+  const toMixed = async () => [
+    { address: '93.184.216.34', family: 4 },
+    { address: '10.0.0.8', family: 4 },
+  ];
+  const toPublic = async () => [{ address: '93.184.216.34', family: 4 }];
+  const toIpv6Local = async () => [{ address: '::1', family: 6 }];
+  const toFail = async () => {
+    throw new Error('ENOTFOUND');
+  };
+
+  assert.equal(await verifyPublicDnsResolution('https://127.0.0.1.nip.io/secret', toLoopback), false);
+  assert.equal(await verifyPublicDnsResolution('https://meta.attacker.example/latest', toMetadata), false);
+  assert.equal(await verifyPublicDnsResolution('https://rebind.attacker.example/', toMixed), false);
+  assert.equal(await verifyPublicDnsResolution('https://ipv6-rebind.example/', toIpv6Local), false);
+  assert.equal(await verifyPublicDnsResolution('https://unresolvable.example/', toFail), false);
+  assert.equal(await verifyPublicDnsResolution('https://example.com/public', toPublic), true);
+  assert.equal(await verifyPublicDnsResolution('https://127.0.0.1/admin', toPublic), false);
+});

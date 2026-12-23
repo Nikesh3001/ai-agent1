@@ -1,4 +1,17 @@
 import type { ProviderUsageMetadata } from './tokenManager';
+import { wrapUntrustedData } from '../src/utils/securityPipeline.ts';
+
+export interface FallbackSourceAttachment {
+  name?: string;
+  mimeType?: string;
+  textContent?: string;
+}
+
+export interface FallbackSourceMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  attachments?: FallbackSourceAttachment[];
+}
 
 export interface NvidiaChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -139,6 +152,33 @@ export function shouldUseNvidiaFallback(err: unknown): boolean {
   return /quota|rate limit|resource_exhausted|timed out|unavailable|econnreset|permission_denied|billing|credits/.test(
     msg
   );
+}
+
+export function buildNvidiaFallbackMessages(
+  messages: FallbackSourceMessage[],
+  nonceTag: string
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  return messages.map((m) => {
+    const parts: string[] = [];
+    if (m.content && m.content.trim()) {
+      parts.push(m.content);
+    }
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      for (const att of m.attachments) {
+        if (att?.textContent && att.textContent.trim()) {
+          parts.push(
+            wrapUntrustedData('attached_file', att.textContent.slice(0, 12_000), nonceTag, {
+              name: String(att.name || 'attachment.txt').slice(0, 80),
+            })
+          );
+        }
+      }
+    }
+    return {
+      role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+      content: parts.join('\n\n'),
+    };
+  });
 }
 
 export function buildOpenAiMessages(

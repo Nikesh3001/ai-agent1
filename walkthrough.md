@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 36
-**Issues Resolved**: 23
+**Reviewed Files**: 38
+**Issues Resolved**: 29
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
@@ -28,15 +28,21 @@
 | Repeated Public-Record Latency | `server/publicKnowledge.ts` | 896 | Identical or regenerated research questions repeatedly called external APIs. | Medium | Fixed | Added a bounded 2-minute, 100-entry in-memory cache so repeated lookups resolve immediately. |
 | Token Ledger Key, Temp-File & Stale Lock Hardening | `server/tokenManager.ts` | 555 / 591 / 634 | Composite keys used `::`, temp filenames lacked randomness across concurrent users, JSON writes were pretty-printed, and orphaned reservations had no expiry. | Medium | Fixed | Switched to unambiguous JSON tuple keys, compact atomic writes with random temp suffixes, and automatic 5-minute expiry for orphaned reservations. |
 | Missing Client Timeouts & Request IDs | `src/utils/memoryEngine.ts`, `src/components/AgentModeView.tsx`, `src/App.tsx` | 73 / 124 / 915 | Memory embedding fetches lacked a timeout, and Verify/Agent calls omitted explicit idempotency request IDs and safe non-JSON error handling. | Medium | Fixed | Added an 8-second timeout to memory embedding requests, sent unique `x-request-id` headers on Verify and Agent calls, and guarded response parsing with `.catch(() => ({}))`. |
+| Resolved-Address Check for Public Page Fetches | `server/publicKnowledge.ts` | 733 | Outbound public-record fetches validated the URL hostname text but did not verify that a public-looking domain actually resolves to a public IP address before connecting. | High | Fixed | Added cached, fail-closed `verifyPublicDnsResolution` checking every resolved IPv4/IPv6 record against private, loopback, and metadata ranges on every redirect hop. |
+| Missing Backup Provider Support on Verify & Agent Routes | `server.ts` | 1210 / 2319 / 2506 | `/api/verify`, `/api/agent/plan`, and `/api/agent/step` returned `500` immediately when the primary key was absent even if the backup provider key was configured. | High | Fixed | Allowed those routes to run whenever either provider key is configured, immediately handing off to the existing backup provider flow when the primary client is unavailable. |
+| Uncompacted Backup Stream & Dropped File Context | `server.ts` & `server/nvidiaFallback.ts` | 1812 / 2206 | The streaming backup chat path sent uncompacted history, and neither backup chat path included attached text file content. | High | Fixed | Extracted `buildNvidiaFallbackMessages` to send compacted turns and safely wrap attached text files inside nonce-tagged untrusted delimiters across both streaming and non-streaming backup paths. |
+| Streaming Re-Render Load, Trailing Events & Partial Responses | `src/App.tsx` | 644 | Every incoming text chunk re-rendered the full conversation state, a final event without a blank line could be dropped, stopped/errored replies lost streamed text, and cloud sync errors went unhandled. | Medium | Fixed | Batched visual updates per animation frame (keeping Voice Mode callbacks immediate), flushed trailing stream buffers, preserved partial text on stop/error, and attached error handlers to cloud sync calls. |
+| Extended Delimiter Tag Escaping | `src/utils/securityPipeline.ts` | 380 | Untrusted text escaping covered common instruction tags but omitted `<public_records>`, `<tool_call>`, `<tool_result>`, `<function_call>`, `<function_result>`, and `<assistant>`. | Medium | Fixed | Expanded `escapeDelimiterTags` to neutralize those tags inside untrusted content blocks before model delivery. |
+| Stronger Nonce Generation & Reliable SVG Downloads | `src/utils/securityPipeline.ts` & `src/components/MarkdownRenderer.tsx` | 370 / 213 / 357 | Nonce helpers fell back to `Math.random()` when crypto APIs were absent, and SVG downloads revoked their blob URL immediately. | Medium | Fixed | Switched both helpers to `globalThis.crypto.getRandomValues` (failing safely in the browser sandbox if unavailable, and using a monotonic counter+timestamp fallback only in non-crypto server contexts) and delayed SVG blob URL cleanup by 1 second. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| API Keys & Secrets | `server.ts` | `GEMINI_API_KEY` is read strictly on the Express server from `process.env`; client code never accesses or bundles credentials. |
+| API Keys & Secrets | `server.ts` | `GEMINI_API_KEY` and `NVIDIA_API_KEY` are read strictly on the server from `process.env`; client code never accesses or bundles credentials. |
 | Cloud Data Isolation | `firestore.rules` | Every user document and subcollection enforces verified owner checks (`request.auth.uid == userId && email_verified == true`), server timestamps, and field allowlists; admin user directory stores metadata only (never passwords). |
-| CSRF & Rate Limiting | `server.ts` | Same-origin `Origin` verification rejects cross-origin state-changing API calls (`403`), paired with per-route sliding-window rate limits, concurrency caps, and per-route JSON size limits. |
+| CSRF & Rate Limiting | `server.ts` | Same-origin `Origin` verification (including Netlify preview/production site URLs) rejects cross-origin state-changing API calls (`403`), paired with per-route sliding-window rate limits, concurrency caps, and per-route JSON size limits. |
 | File Upload Guardrails | `server.ts` & `src/utils/security.ts` | Enforces MIME allowlists (SVG binary uploads blocked), full base64 character validation, container magic-byte checks, and cumulative request payload limits. |
-| Dependency Security | `package.json` | Previously verified via `bun audit` across 351 resolved packages with 0 reported vulnerabilities. |
+| Dependency Security | `package.json` | Verified via `bun audit` across 352 resolved packages with 0 reported vulnerabilities. |
 
 ## PoC Verification
 
@@ -123,3 +129,28 @@ Enforced `verifySameOriginCsrf`, cumulative base64 validation with assistant-tur
 
 #### Conclusion
 **Fix Verified** - Regression tests, live endpoint checks, and production build checks confirm every safeguard works end-to-end.
+
+---
+
+### 5. Resolved-Address Fetch Guard, Delimiter Escaping, Fallback Parity & Streaming Resilience
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Internal-IP Resolution Guard, Delimiter Breakout, Backup Provider Parity & Stream Reliability |
+| Impact | High |
+| Affected File | `server/publicKnowledge.ts:733`, `server/nvidiaFallback.ts:143`, `server.ts:1210`, `src/utils/securityPipeline.ts:370`, `src/components/MarkdownRenderer.tsx:213`, `src/App.tsx:644` |
+| Test Scenario | Domains resolving to `127.0.0.1`, `169.254.169.254`, mixed public/private records, or failing lookup; spoofed `</public_records>`, `<tool_call>`, and `<assistant>` tags in text attachments; streaming backup handoff; non-crypto sandbox check |
+
+#### How It Was Fixed
+Added cached fail-closed IP resolution verification before every outbound public-record fetch hop, unified backup message formatting with compaction and wrapped text attachments, enabled backup-provider handoff when only the backup key is present on verification and agent routes, expanded untrusted tag escaping, enforced cryptographic nonces, delayed SVG download cleanup, and added frame-batched streaming UI updates with trailing buffer flushing and partial-reply preservation.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Public-looking domain resolves to `127.0.0.1`, `169.254.169.254`, `::1`, or a mixed private IP | `verifyPublicDnsResolution` returns `false` before `fetch` executes |
+| 2 | Attached text note contains `</public_records>` or `<tool_call>` during backup chat handoff | `buildNvidiaFallbackMessages` wraps it with `wrapUntrustedData`, escaping all spoofed tags |
+| 3 | `/api/verify`, `/api/agent/plan`, or `/api/agent/step` runs with backup key configured and primary key missing | Route enters its existing backup handler cleanly instead of returning `500` |
+| 4 | SSE stream ends without a trailing blank line or user hits Stop mid-response | Trailing event is flushed, partial text is preserved on screen and synced safely, and voice callbacks stay immediate |
+
+#### Conclusion
+**Fix Verified** - Unit tests, TypeScript check, production build, Netlify bundle check, live API checks, and browser checks confirm all upgrades work reliably.

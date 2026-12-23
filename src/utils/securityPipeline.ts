@@ -366,18 +366,22 @@ function scoreToLevel(score: number): SecurityRiskLevel {
   return 'low';
 }
 
+let fallbackNonceCounter = 0;
+
 function generateNonceTag(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const buf = new Uint8Array(3);
-    crypto.getRandomValues(buf);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    const buf = new Uint8Array(4);
+    globalThis.crypto.getRandomValues(buf);
     return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
   }
-  return Math.random().toString(16).slice(2, 8).padEnd(6, '0');
+  fallbackNonceCounter = (fallbackNonceCounter + 1) & 0xffff;
+  const ts = Date.now().toString(16).slice(-4);
+  return `${ts}${fallbackNonceCounter.toString(16).padStart(4, '0')}`;
 }
 
 export function escapeDelimiterTags(text: string): string {
   return text.replace(
-    /<\/?\s*(system|developer|assistant_override|attached_file|user_memory|project_context|custom_instructions|feedback_preferences|instruction_hierarchy|prior_agent_output|audit_subject|untrusted_data|agent_step|agent_goal|user_prompt)[^>]*>/gi,
+    /<\/?\s*(system|developer|assistant|assistant_override|attached_file|user_memory|project_context|custom_instructions|feedback_preferences|instruction_hierarchy|prior_agent_output|public_records|tool_call|tool_result|function_call|function_result|audit_subject|untrusted_data|agent_step|agent_goal|user_prompt)[^>]*>/gi,
     (m) => escapeXmlText(m)
   );
 }
