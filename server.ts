@@ -58,8 +58,12 @@ import {
   type ProviderUsageMetadata,
   tokenManager,
 } from './server/tokenManager.ts';
+import { resolveGeminiApiKey } from './server/envKeys.ts';
 
 dotenv.config();
+if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false });
+}
 
 const __filename =
   typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
@@ -80,8 +84,8 @@ let cachedAudioGeminiClient: GoogleGenAI | null = null;
 let ttsQuotaCooldownUntil = 0;
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     cachedApiKey = null;
     cachedAudioApiKey = null;
     cachedGeminiClient = null;
@@ -105,8 +109,8 @@ function getGeminiClient(): GoogleGenAI | null {
 
 // Dedicated v1beta client for Gemini 3.8 TTS & audio transcription
 function getAudioGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     cachedAudioApiKey = null;
     cachedAudioGeminiClient = null;
     ttsQuotaCooldownUntil = 0;
@@ -838,7 +842,7 @@ function formatGeminiError(err: unknown): { status: number; message: string; cod
     return {
       status: 400,
       code: 'API_KEY_INVALID',
-      message: 'Gemini API key appears invalid. Verify it in Settings > Secrets.',
+      message: 'The server AI service key is invalid or misconfigured. Please contact the site administrator.',
     };
   }
   if (
@@ -849,14 +853,14 @@ function formatGeminiError(err: unknown): { status: number; message: string; cod
     return {
       status: 402,
       code: 'PAYMENT_REQUIRED',
-      message: 'API credits or billing quota exhausted. Check your provider billing or configure a fallback key in Secrets.',
+      message: 'The AI service billing quota is exhausted right now. Please try again later or notify the site administrator.',
     };
   }
   if (rawMessage.includes('PERMISSION_DENIED') || status === 403) {
     return {
       status: 403,
       code: 'PERMISSION_DENIED',
-      message: 'Permission denied by the Gemini API. Check your API key in Settings > Secrets.',
+      message: 'The server AI service denied access. Please contact the site administrator to check the server API key permissions.',
     };
   }
   if (
@@ -1201,8 +1205,15 @@ export function createApiApp(): express.Express {
         flaggedInjection,
       });
     } catch (err) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+      console.error(
+        '[NEXUS Embed Fallback]',
+        scrubLogMessage(err instanceof Error ? err.message : String(err))
+      );
+      res.json({
+        vectors: safeTexts.map((t) => computeLocalEmbedding(t)),
+        provider: 'local-hash-fallback',
+        flaggedInjection,
+      });
     }
   });
 
@@ -1211,8 +1222,8 @@ export function createApiApp(): express.Express {
     const ai = getGeminiClient();
     const nvidiaReady = isNvidiaConfigured();
     if (!ai && !nvidiaReady) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
+      res.status(503).json({
+        error: 'The AI service is temporarily unavailable (server API key is not configured yet). Please contact the site administrator.',
         code: 'MISSING_API_KEY',
       });
       return;
@@ -1434,8 +1445,8 @@ export function createApiApp(): express.Express {
     const ai = getGeminiClient();
     const nvidiaReady = isNvidiaConfigured();
     if (!ai && !nvidiaReady) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
+      res.status(503).json({
+        error: 'The AI service is temporarily unavailable (server API key is not configured yet). Please contact the site administrator.',
         code: 'MISSING_API_KEY',
       });
       return;
@@ -1718,7 +1729,7 @@ export function createApiApp(): express.Express {
               round === 0 &&
               !usedOpenRecordFallback &&
               activeModel === 'gemini-4-hydrogen' &&
-              isTransientError(roundErr);
+              shouldFallbackToLite(roundErr);
             if (!canFallbackToLite) throw roundErr;
             usedOpenRecordFallback = true;
             activeModel = 'gemini-3.5-flash-lite';
@@ -2004,7 +2015,7 @@ export function createApiApp(): express.Express {
             round === 0 &&
             !streamOpenRecordFallback &&
             activeStreamModel === 'gemini-4-hydrogen' &&
-            isTransientError(streamStartErr);
+            shouldFallbackToLite(streamStartErr);
           if (!canFallbackToLite) throw streamStartErr;
           streamOpenRecordFallback = true;
           activeStreamModel = 'gemini-3.5-flash-lite';
@@ -2321,8 +2332,9 @@ export function createApiApp(): express.Express {
     const ai = getGeminiClient();
     const nvidiaReady = isNvidiaConfigured();
     if (!ai && !nvidiaReady) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
+      res.status(503).json({
+        error: 'The AI service is temporarily unavailable (server API key is not configured yet). Please contact the site administrator.',
+        code: 'MISSING_API_KEY',
       });
       return;
     }
@@ -2515,8 +2527,9 @@ export function createApiApp(): express.Express {
     const ai = getGeminiClient();
     const nvidiaReady = isNvidiaConfigured();
     if (!ai && !nvidiaReady) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.',
+      res.status(503).json({
+        error: 'The AI service is temporarily unavailable (server API key is not configured yet). Please contact the site administrator.',
+        code: 'MISSING_API_KEY',
       });
       return;
     }
@@ -2905,7 +2918,10 @@ export function createApiApp(): express.Express {
   app.post('/api/voice/tts', chatLimiter, ttsConcurrencyGuard, tinyJson, async (req, res) => {
     const audioAi = getAudioGeminiClient();
     if (!audioAi) {
-      res.status(503).json({ error: 'Voice synthesis is unavailable (missing API key).', code: 'MISSING_API_KEY' });
+      res.status(503).json({
+        error: 'Cloud voice synthesis is temporarily unavailable; using local browser voice instead.',
+        code: 'MISSING_API_KEY',
+      });
       return;
     }
 

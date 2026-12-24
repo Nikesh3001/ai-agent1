@@ -1,5 +1,6 @@
 import type { ProviderUsageMetadata } from './tokenManager';
 import { wrapUntrustedData } from '../src/utils/securityPipeline.ts';
+import { resolveNvidiaApiKey } from './envKeys.ts';
 
 export interface FallbackSourceAttachment {
   name?: string;
@@ -45,8 +46,8 @@ let cachedNvidiaKey: string | null = null;
 let nvidiaCooldownUntil = 0;
 
 function readNvidiaApiKey(): string | null {
-  const key = process.env.NVIDIA_API_KEY?.trim();
-  if (!key || key === 'MY_NVIDIA_API_KEY') {
+  const key = resolveNvidiaApiKey();
+  if (!key) {
     cachedNvidiaKey = null;
     return null;
   }
