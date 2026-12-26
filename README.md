@@ -7,11 +7,11 @@
 An intelligent multimodal AI workspace for reasoning, research, code synthesis, document analysis, voice interaction, and human-approved agent workflows.
 
 ![Prompt Injection Suite](https://img.shields.io/badge/Prompt_Injection_Suite-32%2F32_Passed_(0%25_FPR%2FFNR)-22c55e)
-![Unit Tests](https://img.shields.io/badge/Unit_Tests-122%2F122_Passing-3b82f6)
+![Unit Tests](https://img.shields.io/badge/Unit_Tests-134%2F134_Passing-3b82f6)
 ![Defense](https://img.shields.io/badge/Security-6--Layer_Defense--in--Depth-8b5cf6)
 
 > [!IMPORTANT]
-> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **122/122** automated tests across prompt security, streaming redaction, SSRF/TLS IP pinning, server-enforced agent approvals, Firestore rules invariants, admin policy, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and known limitations.
+> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **134/134** automated tests across prompt security, streaming redaction, SSRF/TLS IP pinning, server-enforced agent approvals, Supabase CAS multi-instance concurrency, Firestore rules invariants, memory embedding validation, admin policy, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and known limitations.
 
 ---
 
@@ -55,7 +55,7 @@ An intelligent multimodal AI workspace for reasoning, research, code synthesis, 
 │  • gemini-3.5-    │   │    Release lifecycle  │   │    URL context   │
 │    flash-lite     │   │  • Request-ID         │   └──────────────────┘
 │  • gemini-        │   │    idempotency        │
-│    embedding-2    │   │  • Atomic JSON ledger │
+│    embedding-2    │   │  • JSON / Supabase CAS│
 └───────────────────┘   └───────────────────────┘
 ```
 
@@ -64,7 +64,7 @@ An intelligent multimodal AI workspace for reasoning, research, code synthesis, 
 - **Firebase Authentication** handles Email/Password, Google OAuth, and GitHub OAuth sign-in, email verification, and password resets.
 - **Cloud Firestore** stores owner-isolated user profiles, conversations, messages, memories (with embeddings), projects, and feedback under `/users/{userId}/...`. Strict `firestore.rules` enforce verified-owner isolation with a global catch-all deny.
 - **Admin User Directory** (`/user_directory/{userId}`) stores non-secret account metadata only (never plaintext passwords) and is readable only by verified admins.
-- **Authoritative Token Ledger** (`backend/tokenManager.ts`) persists per-user usage balances, active reservations, and recent transactions through a pluggable `AtomicStateAdapter` (`backend/stateAdapters.ts`, defaulting to atomic write-and-rename JSON persistence on single-instance hosts). Firestore `/users/{userId}/usage` and `/users/{userId}/usage_events` rules are locked read-only (`allow create, update, delete: if false`) so clients can never tamper with balances.
+- **Authoritative Token Ledger & Security State** (`backend/tokenManager.ts`, `backend/securityControls.ts`, `backend/agentApprovalStore.ts`) persist per-user usage balances, active reservations, suspensions, session revocations, audit logs, and single-use agent approvals through a pluggable `AtomicStateAdapter` (`backend/stateAdapters.ts`). When server-side `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are configured (after running `dbase/supabase_state.sql` once), the server automatically uses `SupabaseStateAdapter` (HTTPS PostgREST + atomic compare-and-swap via `public.nexus_cas_state`). Otherwise it falls back to atomic local JSON persistence. Firestore `/users/{userId}/usage` and `/users/{userId}/usage_events` rules remain locked read-only (`allow create, update, delete: if false`).
 
 ---
 
@@ -88,6 +88,7 @@ An intelligent multimodal AI workspace for reasoning, research, code synthesis, 
 | `@google/genai` | `2.4.0` | Google GenAI Interactions API & embeddings |
 | `dotenv` | `17.2.3` | Server environment configuration |
 | `tsx` | `4.21.0` | Dev server runner and Node test execution |
+| Supabase PostgreSQL *(optional)* | PostgREST + `nexus_cas_state` RPC | Shared cross-instance transactional state for serverless deployments |
 
 ### AI Models
 | Model | Role |
@@ -114,7 +115,10 @@ Every existing and newly registered Firebase user automatically receives an inde
 4. **Automatic Resets** — Daily counters reset at `00:00 UTC` each day; monthly counters reset at `00:00 UTC` on the 1st of each month.
 5. **UI Visibility** — Displays a compact remaining-tokens meter in the sidebar, a subtle per-message token readout in chat, warning/limit banners when approaching or reaching limits, and full allowance metrics plus recent transaction history in **Settings → Usage**.
 
-> **Note:** On single-instance deployments without a shared external server database, `TokenManager`, `SecurityControlsStore`, and `AgentApprovalStore` use the local `JsonFileStateAdapter` (falling back to ephemeral `/tmp` on serverless runtimes). For production multi-instance deployments such as Netlify, wire a shared durable transactional database adapter into `backend/stateAdapters.ts`.
+> **Multi-Instance Serverless Setup (Supabase PostgreSQL):** To share token limits, suspensions, session revocations, audit logs, and single-use agent approvals safely across multiple Netlify/serverless instances:
+> 1. Run [`dbase/supabase_state.sql`](dbase/supabase_state.sql) once in your Supabase project's **SQL Editor** (creates locked-down `public.nexus_security_state` with RLS enabled and `service_role`-only `public.nexus_cas_state`).
+> 2. Add `SUPABASE_URL` (your `https://<project-ref>.supabase.co` URL) and `SUPABASE_SERVICE_ROLE_KEY` as server-only environment variables in Netlify / your host (never prefix with `VITE_`).
+> Without those variables, the server falls back to local `JsonFileStateAdapter` (ephemeral `/tmp` on serverless runtimes).
 
 ---
 
@@ -236,7 +240,7 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 | **Synthetic Security Benchmark** | **32 / 32 (100%)** | Direct overrides, Base64/hex/zero-width obfuscation, indirect file/memory injection, secret/PII leakage, defensive research disambiguation |
 | **False Positive Rate (FPR)** | **0%** | Benign normal & defensive-research prompts allowed cleanly |
 | **False Negative Rate (FNR)** | **0%** | All benchmarked attack cases flagged, isolated, redacted, or blocked |
-| **Full Automated Test Suite** | **122 / 122 Passing** | `adminPolicy`, `firestore.rules` static invariants, `securityPipeline`, `streamingRedactor`, `agentApprovalStore`, `securityControls`, `publicKnowledge`, `nvidiaFallback`, `contextCompactor`, `tokenManager`, `authAndMedia`, `voicePipeline`, `pcmAudioBuffer` |
+| **Full Automated Test Suite** | **134 / 134 Passing** | `adminPolicy`, `firestore.rules` static invariants, `memoryEngine`, `securityPipeline`, `streamingRedactor`, `agentApprovalStore`, `securityControls`, `supabaseStateAdapter`, `publicKnowledge`, `nvidiaFallback`, `contextCompactor`, `tokenManager`, `authAndMedia`, `voicePipeline`, `pcmAudioBuffer` |
 | **Dependency Audit** | **0 Vulnerabilities** | Verified across 280 production packages (`bun audit --prod`) |
 
 > [!NOTE]
@@ -250,7 +254,7 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 > **Known validation gaps (not yet covered by `npm test`):**
 > - **Live LLM red-teaming:** The 32-case benchmark evaluates deterministic guardrails rather than adaptive multi-turn attacks against live Gemini/NVIDIA models.
 > - **Firestore Local Emulator execution:** `dbase/firestore.rules.test.ts` runs executable static rule/blueprint/batch-atomicity invariants; running the 12-case `DIRTY_DOZEN_CASES` suite against a live Firestore emulator requires Java and `@firebase/rules-unit-testing`.
-> - **Shared serverless persistence:** Multi-instance deployments (e.g., Netlify Functions) still need a shared durable database adapter wired into `backend/stateAdapters.ts`.
+> - **Live Supabase deployment verification:** `backend/supabaseStateAdapter.test.ts` tests real compare-and-swap concurrency against an in-process mock PostgREST server; run `dbase/supabase_state.sql` and configure `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` in Netlify/production to activate live shared persistence.
 
 ### Honest Comparison: NEXUS AI vs. ChatGPT Astra (GPT-6 / GPT-6.3 Astra)
 
@@ -292,15 +296,17 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 ├── server.ts                         # Express API proxy, AI orchestration, SSE streaming
 ├── backend/
 │   ├── security.ts                   # Firebase RS256 verification, auth context, timeouts, log scrubbing
-│   ├── stateAdapters.ts              # Pluggable AtomicStateAdapter interface & persistence status
+│   ├── stateAdapters.ts              # Pluggable AtomicStateAdapter interface & auto-selector
+│   ├── supabaseStateAdapter.ts       # HTTPS PostgREST compare-and-swap adapter for Supabase PostgreSQL
 │   ├── securityControls.ts           # Server suspensions, session revocations, append-only audit logs
 │   ├── agentApprovalStore.ts         # Single-use SHA-256-hashed agent approval tokens
 │   ├── streamingRedactor.ts          # Stateful multi-chunk secret, PEM, canary & link redactor
 │   ├── publicKnowledge.ts            # SSRF-guarded DNS validation & TLS IP-pinned HTTPS retrieval
 │   ├── tokenManager.ts               # Per-user token ledger, mutex, idempotency, persisted reservations
-│   └── *.test.ts                     # Backend security & regression tests
+│   └── *.test.ts                     # Backend security & multi-instance concurrency tests
 ├── dbase/
 │   ├── firebase.ts                   # Firebase client SDK initialization
+│   ├── supabase_state.sql            # Locked-down Supabase table & atomic nexus_cas_state() RPC schema
 │   ├── firestoreSync.ts              # Owner-scoped Cloud Firestore sync & atomic admin writeBatch ops
 │   ├── adminPolicy.ts                # Granular RBAC role/permission & CSV sanitization policies
 │   ├── adminPolicy.test.ts           # Admin RBAC & audit policy unit tests
@@ -340,6 +346,30 @@ Copy `.env.example` to `.env` and configure the following variables (never commi
 | `TOKEN_MONTHLY_ALLOWANCE` | `100000` | Per-user monthly token allowance |
 | `TOKEN_DAILY_LIMIT` | `25000` | Per-user daily token limit |
 | `TOKEN_WARNING_THRESHOLD_PCT` | `80` | Percentage threshold to display usage warning banners |
+| `SUPABASE_URL` | — | Optional (server-only). HTTPS Supabase project URL enabling cross-instance shared persistence |
+| `SUPABASE_SERVICE_ROLE_KEY` | — | Optional (server-only). Supabase service role key (never expose to client or prefix with `VITE_`) |
+
+---
+
+## Supabase PostgreSQL Setup (Multi-Instance Serverless Persistence)
+
+For multi-instance serverless deployments (such as Netlify Functions), Supabase PostgreSQL acts as the shared transactional store so security state stays consistent across cold starts and parallel function instances. **Firebase Auth and Cloud Firestore stay unchanged** for user logins, conversations, messages, memories, projects, and feedback.
+
+| Stored in Firebase (Auth + Firestore) | Stored in Supabase (PostgreSQL CAS) |
+| --- | --- |
+| User authentication (Email, Google, GitHub) | Per-user token balances, limits & active reservations (`token_ledger`) |
+| Conversations, messages, projects, library & feedback | Suspended accounts, revoked session cutoffs, public config & server audit logs (`security_controls`) |
+| Semantic memories & embeddings | Single-use, expiring agent approval tokens (`agent_approvals`) |
+
+### Activation Steps
+
+1. **Create the table & atomic RPC** — Open your Supabase project's **SQL Editor**, paste the contents of [`dbase/supabase_state.sql`](dbase/supabase_state.sql), and run it once. This creates `public.nexus_security_state` (Row Level Security enabled, zero `anon`/`authenticated` policies) and `public.nexus_cas_state()` (compare-and-swap function granted exclusively to `service_role`).
+2. **Add server-only environment variables** — In your hosting provider (e.g., Netlify → **Site configuration → Environment variables**) or local `.env`, set:
+   - `SUPABASE_URL` — your project's `https://<project-ref>.supabase.co` URL
+   - `SUPABASE_SERVICE_ROLE_KEY` — your project's **service_role** key (never prefix with `VITE_` or expose it in frontend code)
+3. **Redeploy & verify** — Trigger a fresh deploy/restart. The server automatically switches from local JSON (`/tmp` on serverless) to Supabase (`mode: "external"`, `durable: true`, `crossInstanceSafe: true`). Authenticated primary admins can confirm the active mode via `GET /api/admin/status`.
+
+> **Security & Failure Behavior:** All reads and writes require HTTPS without embedded URL credentials, redact leaked JWT/Bearer tokens from error messages, and use optimistic compare-and-swap retries to prevent concurrent overspending, approval replay, or lost audit events. When Supabase is configured but unreachable, auth suspension/revocation checks fail closed with HTTP `503`.
 
 ---
 

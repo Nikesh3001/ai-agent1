@@ -6,10 +6,10 @@ import {
 import {
   type AtomicStateAdapter,
   buildPersistenceStatus,
+  createDefaultStateAdapter,
   InMemoryStateAdapter,
   JsonFileStateAdapter,
   type PersistenceStatus,
-  resolveDefaultStatePath,
   warnIfEphemeralServerless,
 } from './stateAdapters.ts';
 
@@ -191,10 +191,10 @@ export class AgentApprovalStore {
         storeName: 'AgentApprovalStore',
       });
     } else {
-      const def = resolveDefaultStatePath('agent-approvals.json', 'nexus-agent-approvals.json');
-      this.adapter = new JsonFileStateAdapter<PersistedAgentApprovalState>({
-        filePath: def.filePath,
-        isEphemeralTmp: def.isEphemeralTmp,
+      this.adapter = createDefaultStateAdapter<PersistedAgentApprovalState>({
+        storeKey: 'agent_approvals',
+        localFileName: 'agent-approvals.json',
+        serverlessFileName: 'nexus-agent-approvals.json',
         storeName: 'AgentApprovalStore',
       });
     }

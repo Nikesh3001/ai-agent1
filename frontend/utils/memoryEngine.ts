@@ -1,6 +1,41 @@
 import { FeedbackEntry, MemoryCategory, MemoryItem, MemoryTrustLevel, RetrievedMemoryRef } from '../types';
 import { scanMemoryForPoisoning } from './securityPipeline';
 
+export const MAX_EMBEDDING_DIMS = 3072;
+
+/**
+ * Validates every single element of a memory embedding vector (Firestore rules
+ * can only bound array length and spot-check endpoints, so full validation runs
+ * in application/backend code before storage and during retrieval).
+ */
+export function isValidEmbeddingVector(
+  value: unknown,
+  maxDims = MAX_EMBEDDING_DIMS
+): value is number[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > maxDims) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const n = value[i];
+    if (typeof n !== 'number' || !Number.isFinite(n)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns a clean copied vector only if every element is a finite number within
+ * bounds; returns undefined instead of filtering elements (which would shift
+ * vector coordinate indices and corrupt cosine similarity).
+ */
+export function validateEmbeddingVector(
+  value: unknown,
+  maxDims = MAX_EMBEDDING_DIMS
+): number[] | undefined {
+  return isValidEmbeddingVector(value, maxDims) ? value.slice() : undefined;
+}
+
 export function computeLocalVector(text: string, dims = 128): number[] {
   const vec = new Array<number>(dims).fill(0);
   const normalized = text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').trim();
@@ -37,7 +72,7 @@ export function computeLocalVector(text: string, dims = 128): number[] {
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
-  if (!a || !b || a.length === 0 || b.length === 0 || a.length !== b.length) {
+  if (!isValidEmbeddingVector(a) || !isValidEmbeddingVector(b) || a.length !== b.length) {
     return 0;
   }
   let dot = 0;
@@ -49,7 +84,8 @@ export function cosineSimilarity(a: number[], b: number[]): number {
     normB += b[i] * b[i];
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom > 0 ? dot / denom : 0;
+  const sim = denom > 0 ? dot / denom : 0;
+  return Number.isFinite(sim) ? sim : 0;
 }
 
 function lexicalOverlap(query: string, target: string): number {
@@ -84,8 +120,11 @@ export async function generateMemoryEmbedding(
     });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data.vectors) && Array.isArray(data.vectors[0]) && data.vectors[0].length > 0) {
-        return data.vectors[0];
+      if (Array.isArray(data.vectors)) {
+        const validVec = validateEmbeddingVector(data.vectors[0]);
+        if (validVec) {
+          return validVec;
+        }
       }
     }
   } catch {
@@ -137,12 +176,12 @@ export function retrieveRelevantMemories(
 ): RankedMemory[] {
   const safeMemories = memories.filter((mem) => !mem.flaggedInjection && mem.trustLevel !== 'quarantined');
   if (safeMemories.length === 0) return [];
-  const qVec = queryEmbedding && queryEmbedding.length > 0 ? queryEmbedding : computeLocalVector(query);
+  const qVec = isValidEmbeddingVector(queryEmbedding) ? queryEmbedding : computeLocalVector(query);
 
   const scored = safeMemories.map((mem) => {
     const memText = `${mem.title} ${mem.content}`;
     const memVec =
-      mem.embedding && mem.embedding.length === qVec.length
+      isValidEmbeddingVector(mem.embedding) && mem.embedding.length === qVec.length
         ? mem.embedding
         : computeLocalVector(memText, qVec.length);
     const semantic = Math.max(0, cosineSimilarity(qVec, memVec));

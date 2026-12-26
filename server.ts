@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { evaluateMathExpression } from './frontend/utils/mathEvaluator.ts';
+import { isValidEmbeddingVector } from './frontend/utils/memoryEngine.ts';
 import {
   isAllowedAudioMime,
   isAllowedBinaryMime,
@@ -1113,7 +1114,7 @@ export function createApiApp(): express.Express {
   const VALID_ADMIN_UID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
   // Enforce server-side suspension and instant session revocation on all protected /api/* endpoints
-  app.use('/api', (req, res, next) => {
+  app.use('/api', async (req, res, next) => {
     if (req.method === 'GET' && (req.path === '/health' || req.path === '/config/public')) {
       next();
       return;
@@ -1127,6 +1128,22 @@ export function createApiApp(): express.Express {
     if (auth.emailVerified && auth.email === SERVER_ADMIN_EMAIL) {
       next();
       return;
+    }
+    if (securityControls.getPersistenceStatus().mode === 'external') {
+      try {
+        await securityControls.refreshFromAdapter();
+      } catch (err) {
+        console.error(
+          '[NEXUS SecurityControls Refresh Error]',
+          scrubLogMessage(err instanceof Error ? err.message : String(err))
+        );
+        // Fail closed when shared security control store is configured but unreachable
+        res.status(503).json({
+          error: 'Security verification is temporarily unavailable. Please retry shortly.',
+          code: 'SECURITY_STATE_UNAVAILABLE',
+        });
+        return;
+      }
     }
     if (securityControls.isTokenRevoked(auth.uid, auth.iat, auth.authTime)) {
       res.status(401).json({
@@ -1149,7 +1166,17 @@ export function createApiApp(): express.Express {
   });
 
   // Public non-PII operational config (used by LoginPage to honor signupsEnabled & maintenanceMode)
-  app.get('/api/config/public', calcLimiter, (_req, res) => {
+  app.get('/api/config/public', calcLimiter, async (_req, res) => {
+    if (securityControls.getPersistenceStatus().mode === 'external') {
+      try {
+        await securityControls.refreshFromAdapter();
+      } catch (err) {
+        console.error(
+          '[NEXUS PublicConfig Refresh Error]',
+          scrubLogMessage(err instanceof Error ? err.message : String(err))
+        );
+      }
+    }
     res.json(securityControls.getPublicConfig());
   });
 
@@ -1227,7 +1254,28 @@ export function createApiApp(): express.Express {
     next();
   };
 
-  app.get('/api/admin/status', chatLimiter, requireAdminAuth, (_req, res) => {
+  app.get('/api/admin/status', chatLimiter, requireAdminAuth, async (_req, res) => {
+    if (
+      securityControls.getPersistenceStatus().mode === 'external' ||
+      tokenManager.getPersistenceStatus().mode === 'external'
+    ) {
+      try {
+        await Promise.all([
+          securityControls.refreshFromAdapter(),
+          tokenManager.refreshFromAdapter(),
+        ]);
+      } catch (err) {
+        console.error(
+          '[NEXUS Admin Status Refresh Error]',
+          scrubLogMessage(err instanceof Error ? err.message : String(err))
+        );
+        res.status(503).json({
+          error: 'Unable to load shared security state right now.',
+          code: 'SECURITY_STATE_UNAVAILABLE',
+        });
+        return;
+      }
+    }
     const ttsCooldownRemainingMs = Math.max(0, ttsQuotaCooldownUntil - Date.now());
     const tokenSummary = tokenManager.getAdminSummary();
     res.json({
@@ -1247,14 +1295,29 @@ export function createApiApp(): express.Express {
     });
   });
 
-  app.get('/api/admin/audit', chatLimiter, requireAdminAuth, (_req, res) => {
+  app.get('/api/admin/audit', chatLimiter, requireAdminAuth, async (_req, res) => {
+    if (securityControls.getPersistenceStatus().mode === 'external') {
+      try {
+        await securityControls.refreshFromAdapter();
+      } catch (err) {
+        console.error(
+          '[NEXUS Admin Audit Refresh Error]',
+          scrubLogMessage(err instanceof Error ? err.message : String(err))
+        );
+        res.status(503).json({
+          error: 'Unable to load shared audit logs right now.',
+          code: 'SECURITY_STATE_UNAVAILABLE',
+        });
+        return;
+      }
+    }
     res.json({
       ok: true,
       logs: securityControls.getAuditLogs(100),
     });
   });
 
-  app.post('/api/admin/users/suspend', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+  app.post('/api/admin/users/suspend', heavyLimiter, requireAdminAuth, tinyJson, async (req, res) => {
     const auth = getRequestAuth(req);
     const body = (req.body || {}) as {
       targetUid?: unknown;
@@ -1279,18 +1342,29 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const result = securityControls.setSuspended({
-      actorUid: auth.uid!,
-      actorEmail: auth.email!,
-      targetUid,
-      targetEmail,
-      suspended,
-      note,
-    });
-    res.json({ ok: true, targetUid, suspended: result.suspended, audit: result.audit });
+    try {
+      const result = await securityControls.setSuspendedAsync({
+        actorUid: auth.uid!,
+        actorEmail: auth.email!,
+        targetUid,
+        targetEmail,
+        suspended,
+        note,
+      });
+      res.json({ ok: true, targetUid, suspended: result.suspended, audit: result.audit });
+    } catch (err) {
+      console.error(
+        '[NEXUS Admin Suspend Error]',
+        scrubLogMessage(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        error: 'Unable to persist suspension state right now.',
+        code: 'SECURITY_STATE_UNAVAILABLE',
+      });
+    }
   });
 
-  app.post('/api/admin/users/revoke-tokens', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+  app.post('/api/admin/users/revoke-tokens', heavyLimiter, requireAdminAuth, tinyJson, async (req, res) => {
     const auth = getRequestAuth(req);
     const body = (req.body || {}) as { targetUid?: unknown; targetEmail?: unknown };
     const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
@@ -1308,36 +1382,58 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const result = securityControls.revokeUserSessions({
-      actorUid: auth.uid!,
-      actorEmail: auth.email!,
-      targetUid,
-      targetEmail,
-    });
-    res.json({
-      ok: true,
-      targetUid,
-      revokedBeforeSec: result.revokedBeforeSec,
-      audit: result.audit,
-    });
+    try {
+      const result = await securityControls.revokeUserSessionsAsync({
+        actorUid: auth.uid!,
+        actorEmail: auth.email!,
+        targetUid,
+        targetEmail,
+      });
+      res.json({
+        ok: true,
+        targetUid,
+        revokedBeforeSec: result.revokedBeforeSec,
+        audit: result.audit,
+      });
+    } catch (err) {
+      console.error(
+        '[NEXUS Admin Revoke Error]',
+        scrubLogMessage(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        error: 'Unable to persist session revocation right now.',
+        code: 'SECURITY_STATE_UNAVAILABLE',
+      });
+    }
   });
 
-  app.post('/api/admin/settings', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+  app.post('/api/admin/settings', heavyLimiter, requireAdminAuth, tinyJson, async (req, res) => {
     const auth = getRequestAuth(req);
     const body = (req.body || {}) as {
       signupsEnabled?: unknown;
       maintenanceMode?: unknown;
       maintenanceMessage?: unknown;
     };
-    const result = securityControls.updatePublicConfig({
-      actorUid: auth.uid!,
-      actorEmail: auth.email!,
-      signupsEnabled: body.signupsEnabled !== false,
-      maintenanceMode: body.maintenanceMode === true,
-      maintenanceMessage:
-        typeof body.maintenanceMessage === 'string' ? body.maintenanceMessage : '',
-    });
-    res.json({ ok: true, config: result.config, audit: result.audit });
+    try {
+      const result = await securityControls.updatePublicConfigAsync({
+        actorUid: auth.uid!,
+        actorEmail: auth.email!,
+        signupsEnabled: body.signupsEnabled !== false,
+        maintenanceMode: body.maintenanceMode === true,
+        maintenanceMessage:
+          typeof body.maintenanceMessage === 'string' ? body.maintenanceMessage : '',
+      });
+      res.json({ ok: true, config: result.config, audit: result.audit });
+    } catch (err) {
+      console.error(
+        '[NEXUS Admin Settings Error]',
+        scrubLogMessage(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        error: 'Unable to persist platform settings right now.',
+        code: 'SECURITY_STATE_UNAVAILABLE',
+      });
+    }
   });
 
   app.post('/api/admin/tokens/reset', heavyLimiter, requireAdminAuth, tinyJson, async (req, res) => {
@@ -1363,7 +1459,7 @@ export function createApiApp(): express.Express {
 
     try {
       const snapshot = await tokenManager.resetUserUsage(targetUid, scope);
-      const audit = securityControls.recordTokenReset({
+      const audit = await securityControls.recordTokenResetAsync({
         actorUid: auth.uid!,
         actorEmail: auth.email!,
         targetUid,
@@ -1447,8 +1543,8 @@ export function createApiApp(): express.Express {
         'Embedding request'
       );
       const vectors = (result.embeddings ?? []).map((e) => e.values ?? []);
-      if (vectors.length !== safeTexts.length) {
-        throw new Error('Embedding count mismatch');
+      if (vectors.length !== safeTexts.length || vectors.some((vec) => !isValidEmbeddingVector(vec))) {
+        throw new Error('Embedding count or vector validation failed');
       }
       res.json({
         vectors,
@@ -2828,15 +2924,22 @@ export function createApiApp(): express.Express {
     });
 
     if (!approved.ok) {
-      securityControls.recordAgentApprovalEvent({
-        actorUid: actorId,
-        actorEmail: auth.email || '',
-        action: 'AGENT_APPROVAL_REJECTED',
-        runId: safeRunId,
-        stepId: safeStepId,
-        tool: 'unknown',
-        details: `${approved.code}: ${approved.message}`,
-      });
+      await securityControls
+        .recordAgentApprovalEventAsync({
+          actorUid: actorId,
+          actorEmail: auth.email || '',
+          action: 'AGENT_APPROVAL_REJECTED',
+          runId: safeRunId,
+          stepId: safeStepId,
+          tool: 'unknown',
+          details: `${approved.code}: ${approved.message}`,
+        })
+        .catch((err) => {
+          console.error(
+            '[NEXUS Agent Approval Audit Error]',
+            scrubLogMessage(err instanceof Error ? err.message : String(err))
+          );
+        });
       const status =
         approved.code === 'APPROVAL_FORBIDDEN'
           ? 403
@@ -2847,15 +2950,22 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    securityControls.recordAgentApprovalEvent({
-      actorUid: actorId,
-      actorEmail: auth.email || '',
-      action: 'AGENT_APPROVAL_GRANTED',
-      runId: approved.runId,
-      stepId: approved.stepId,
-      tool: approved.tool,
-      details: `Issued single-use approval token expiring at ${new Date(approved.expiresAtMs).toISOString()} (paramsHash=${approved.paramsHash.slice(0, 16)}...)`,
-    });
+    await securityControls
+      .recordAgentApprovalEventAsync({
+        actorUid: actorId,
+        actorEmail: auth.email || '',
+        action: 'AGENT_APPROVAL_GRANTED',
+        runId: approved.runId,
+        stepId: approved.stepId,
+        tool: approved.tool,
+        details: `Issued single-use approval token expiring at ${new Date(approved.expiresAtMs).toISOString()} (paramsHash=${approved.paramsHash.slice(0, 16)}...)`,
+      })
+      .catch((err) => {
+        console.error(
+          '[NEXUS Agent Approval Audit Error]',
+          scrubLogMessage(err instanceof Error ? err.message : String(err))
+        );
+      });
 
     res.json({
       ok: true,
@@ -2976,15 +3086,22 @@ export function createApiApp(): express.Express {
       tool: allowedTool,
     });
     if (!approvalCheck.ok) {
-      securityControls.recordAgentApprovalEvent({
-        actorUid: actorId,
-        actorEmail: authCtx.email || '',
-        action: 'AGENT_APPROVAL_REJECTED',
-        runId: approvalCheck.runId,
-        stepId: approvalCheck.stepId,
-        tool: allowedTool,
-        details: `${approvalCheck.code}: ${approvalCheck.message}`,
-      });
+      await securityControls
+        .recordAgentApprovalEventAsync({
+          actorUid: actorId,
+          actorEmail: authCtx.email || '',
+          action: 'AGENT_APPROVAL_REJECTED',
+          runId: approvalCheck.runId,
+          stepId: approvalCheck.stepId,
+          tool: allowedTool,
+          details: `${approvalCheck.code}: ${approvalCheck.message}`,
+        })
+        .catch((err) => {
+          console.error(
+            '[NEXUS Agent Approval Audit Error]',
+            scrubLogMessage(err instanceof Error ? err.message : String(err))
+          );
+        });
       res.status(403).json({
         error: approvalCheck.message,
         code: approvalCheck.code,
@@ -2992,15 +3109,22 @@ export function createApiApp(): express.Express {
       return;
     }
     if (approvalCheck.approvalConsumed) {
-      securityControls.recordAgentApprovalEvent({
-        actorUid: actorId,
-        actorEmail: authCtx.email || '',
-        action: 'AGENT_APPROVAL_CONSUMED',
-        runId: approvalCheck.runId,
-        stepId: approvalCheck.stepId,
-        tool: allowedTool,
-        details: `Consumed single-use approval token (paramsHash=${approvalCheck.paramsHash.slice(0, 16)}...)`,
-      });
+      await securityControls
+        .recordAgentApprovalEventAsync({
+          actorUid: actorId,
+          actorEmail: authCtx.email || '',
+          action: 'AGENT_APPROVAL_CONSUMED',
+          runId: approvalCheck.runId,
+          stepId: approvalCheck.stepId,
+          tool: allowedTool,
+          details: `Consumed single-use approval token (paramsHash=${approvalCheck.paramsHash.slice(0, 16)}...)`,
+        })
+        .catch((err) => {
+          console.error(
+            '[NEXUS Agent Approval Audit Error]',
+            scrubLogMessage(err instanceof Error ? err.message : String(err))
+          );
+        });
     }
 
     // Reserve tokens BEFORE outbound public-record fetches

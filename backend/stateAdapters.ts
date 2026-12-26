@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { resolveSupabaseConfig, SupabaseStateAdapter } from './supabaseStateAdapter.ts';
 
 export type PersistenceMode = 'external' | 'file' | 'ephemeral_tmp' | 'memory';
 
@@ -79,6 +80,8 @@ export interface AtomicStateAdapter<T> {
   readonly crossInstanceSafe: boolean;
   load(): T | null;
   save(nextState: T): void;
+  refresh?(): Promise<void>;
+  flush?(): Promise<void>;
   transact<R>(fn: (current: T | null) => { next?: T; result: R }): Promise<R>;
 }
 
@@ -210,4 +213,37 @@ export function warnIfEphemeralServerless(status: PersistenceStatus, storeName: 
   if (warnedStores.has(storeName)) return;
   warnedStores.add(storeName);
   console.warn(`[NEXUS SECURITY WARNING] ${status.warning}`);
+}
+
+/**
+ * Selects Supabase PostgreSQL (cross-instance safe, durable) automatically when
+ * server-side SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are configured; otherwise
+ * falls back to atomic local JSON persistence (reporting ephemeral_tmp in serverless).
+ */
+export function createDefaultStateAdapter<T>(options: {
+  storeKey: string;
+  localFileName: string;
+  serverlessFileName: string;
+  storeName: string;
+  env?: NodeJS.ProcessEnv;
+}): AtomicStateAdapter<T> {
+  const supabase = resolveSupabaseConfig(options.env);
+  if (supabase) {
+    return new SupabaseStateAdapter<T>({
+      url: supabase.url,
+      serviceRoleKey: supabase.serviceRoleKey,
+      storeKey: options.storeKey,
+      storeName: options.storeName,
+    });
+  }
+  const def = resolveDefaultStatePath(
+    options.localFileName,
+    options.serverlessFileName,
+    options.env
+  );
+  return new JsonFileStateAdapter<T>({
+    filePath: def.filePath,
+    isEphemeralTmp: def.isEphemeralTmp,
+    storeName: options.storeName,
+  });
 }

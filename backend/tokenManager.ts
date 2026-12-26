@@ -2,10 +2,10 @@ import crypto from 'crypto';
 import {
   type AtomicStateAdapter,
   buildPersistenceStatus,
+  createDefaultStateAdapter,
   InMemoryStateAdapter,
   JsonFileStateAdapter,
   type PersistenceStatus,
-  resolveDefaultStatePath,
   warnIfEphemeralServerless,
 } from './stateAdapters.ts';
 
@@ -545,10 +545,10 @@ export class TokenManager {
         storeName: 'TokenManager',
       });
     } else {
-      const def = resolveDefaultStatePath('token-ledger.json', 'nexus-token-ledger.json');
-      this.adapter = new JsonFileStateAdapter<PersistedLedger>({
-        filePath: def.filePath,
-        isEphemeralTmp: def.isEphemeralTmp,
+      this.adapter = createDefaultStateAdapter<PersistedLedger>({
+        storeKey: 'token_ledger',
+        localFileName: 'token-ledger.json',
+        serverlessFileName: 'nexus-token-ledger.json',
         storeName: 'TokenManager',
       });
     }
@@ -675,6 +675,14 @@ export class TokenManager {
     this.hydrateFromSnapshot(this.adapter.load());
   }
 
+  public async refreshFromAdapter(): Promise<void> {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    if (typeof this.adapter.refresh === 'function') {
+      await this.adapter.refresh();
+    }
+    this.hydrateFromSnapshot(this.adapter.load());
+  }
+
   private buildSnapshot(): PersistedLedger {
     return {
       version: 1,
@@ -689,9 +697,7 @@ export class TokenManager {
       return Promise.resolve(fn().result);
     }
     return this.adapter.transact<R>((current) => {
-      if (current) {
-        this.hydrateFromSnapshot(current);
-      }
+      this.hydrateFromSnapshot(current);
       const outcome = fn();
       if (outcome.dirty) {
         return { next: this.buildSnapshot(), result: outcome.result };

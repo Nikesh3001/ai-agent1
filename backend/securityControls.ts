@@ -2,10 +2,10 @@ import crypto from 'crypto';
 import {
   type AtomicStateAdapter,
   buildPersistenceStatus,
+  createDefaultStateAdapter,
   InMemoryStateAdapter,
   JsonFileStateAdapter,
   type PersistenceStatus,
-  resolveDefaultStatePath,
   warnIfEphemeralServerless,
 } from './stateAdapters.ts';
 
@@ -104,10 +104,10 @@ export class SecurityControlsStore {
         storeName: 'SecurityControlsStore',
       });
     } else {
-      const def = resolveDefaultStatePath('security-controls.json', 'nexus-security-controls.json');
-      this.adapter = new JsonFileStateAdapter<PersistedSecurityState>({
-        filePath: def.filePath,
-        isEphemeralTmp: def.isEphemeralTmp,
+      this.adapter = createDefaultStateAdapter<PersistedSecurityState>({
+        storeKey: 'security_controls',
+        localFileName: 'security-controls.json',
+        serverlessFileName: 'nexus-security-controls.json',
         storeName: 'SecurityControlsStore',
       });
     }
@@ -119,6 +119,20 @@ export class SecurityControlsStore {
     );
     warnIfEphemeralServerless(this.persistenceStatus, 'SecurityControlsStore');
     this.loadFromAdapter();
+  }
+
+  public async refreshFromAdapter(): Promise<void> {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    if (typeof this.adapter.refresh === 'function') {
+      await this.adapter.refresh();
+    }
+    this.hydrateFromSnapshot(this.adapter.load());
+  }
+
+  public async flush(): Promise<void> {
+    if (typeof this.adapter.flush === 'function') {
+      await this.adapter.flush();
+    }
   }
 
   public getPersistenceStatus(): PersistenceStatus {
@@ -180,16 +194,35 @@ export class SecurityControlsStore {
     this.hydrateFromSnapshot(this.adapter.load());
   }
 
-  private persistToDisk(): void {
-    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
-    const payload: PersistedSecurityState = {
+  private buildSnapshot(): PersistedSecurityState {
+    return {
       version: 1,
       suspendedUsers: Object.fromEntries(this.suspendedUsers.entries()),
       revokedBeforeSec: Object.fromEntries(this.revokedBeforeSec.entries()),
       publicConfig: { ...this.publicConfig },
       auditLogs: this.auditLogs.slice(0, MAX_AUDIT_LOGS),
     };
-    this.adapter.save(payload);
+  }
+
+  private persistToDisk(): void {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    this.adapter.save(this.buildSnapshot());
+  }
+
+  public async transactState<R>(
+    fn: () => { dirty: boolean; result: R }
+  ): Promise<R> {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) {
+      return fn().result;
+    }
+    return this.adapter.transact<R>((current) => {
+      this.hydrateFromSnapshot(current);
+      const outcome = fn();
+      if (outcome.dirty) {
+        return { next: this.buildSnapshot(), result: outcome.result };
+      }
+      return { result: outcome.result };
+    });
   }
 
   private appendAudit(entry: {
@@ -255,7 +288,7 @@ export class SecurityControlsStore {
     return true;
   }
 
-  public setSuspended(params: {
+  private applySetSuspended(params: {
     actorUid: string;
     actorEmail: string;
     targetUid: string;
@@ -265,7 +298,6 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): { suspended: boolean; audit: ServerAuditLogRecord } {
     const nowMs = params.nowMs ?? Date.now();
-    this.loadFromAdapter();
     const targetEmail = sanitizeText(params.targetEmail || '', 254);
     const note = sanitizeText(params.note || '', 500);
 
@@ -295,11 +327,40 @@ export class SecurityControlsStore {
           : 'Restored server API access.'),
       nowMs,
     });
-    this.persistToDisk();
     return { suspended: params.suspended, audit };
   }
 
-  public revokeUserSessions(params: {
+  public setSuspended(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    suspended: boolean;
+    note?: string;
+    nowMs?: number;
+  }): { suspended: boolean; audit: ServerAuditLogRecord } {
+    this.loadFromAdapter();
+    const result = this.applySetSuspended(params);
+    this.persistToDisk();
+    return result;
+  }
+
+  public async setSuspendedAsync(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    suspended: boolean;
+    note?: string;
+    nowMs?: number;
+  }): Promise<{ suspended: boolean; audit: ServerAuditLogRecord }> {
+    return this.transactState(() => ({
+      dirty: true,
+      result: this.applySetSuspended(params),
+    }));
+  }
+
+  private applyRevokeUserSessions(params: {
     actorUid: string;
     actorEmail: string;
     targetUid: string;
@@ -307,7 +368,6 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): { revokedBeforeSec: number; audit: ServerAuditLogRecord } {
     const nowMs = params.nowMs ?? Date.now();
-    this.loadFromAdapter();
     const cutoffSec = Math.floor(nowMs / 1000);
     this.revokedBeforeSec.set(params.targetUid, cutoffSec);
     const audit = this.appendAudit({
@@ -319,8 +379,52 @@ export class SecurityControlsStore {
       details: `Invalidated all active API tokens issued at or before ${new Date(cutoffSec * 1000).toISOString()}.`,
       nowMs,
     });
-    this.persistToDisk();
     return { revokedBeforeSec: cutoffSec, audit };
+  }
+
+  public revokeUserSessions(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    nowMs?: number;
+  }): { revokedBeforeSec: number; audit: ServerAuditLogRecord } {
+    this.loadFromAdapter();
+    const result = this.applyRevokeUserSessions(params);
+    this.persistToDisk();
+    return result;
+  }
+
+  public async revokeUserSessionsAsync(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    nowMs?: number;
+  }): Promise<{ revokedBeforeSec: number; audit: ServerAuditLogRecord }> {
+    return this.transactState(() => ({
+      dirty: true,
+      result: this.applyRevokeUserSessions(params),
+    }));
+  }
+
+  private applyRecordTokenReset(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    scope: 'daily' | 'monthly' | 'both';
+    nowMs?: number;
+  }): ServerAuditLogRecord {
+    return this.appendAudit({
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail,
+      action: 'TOKENS_RESET',
+      targetUid: params.targetUid,
+      targetEmail: sanitizeText(params.targetEmail || '', 254),
+      details: `Reset server token ledger (${params.scope}).`,
+      nowMs: params.nowMs,
+    });
   }
 
   public recordTokenReset(params: {
@@ -332,17 +436,45 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): ServerAuditLogRecord {
     this.loadFromAdapter();
-    const audit = this.appendAudit({
-      actorUid: params.actorUid,
-      actorEmail: params.actorEmail,
-      action: 'TOKENS_RESET',
-      targetUid: params.targetUid,
-      targetEmail: sanitizeText(params.targetEmail || '', 254),
-      details: `Reset server token ledger (${params.scope}).`,
-      nowMs: params.nowMs,
-    });
+    const audit = this.applyRecordTokenReset(params);
     this.persistToDisk();
     return audit;
+  }
+
+  public async recordTokenResetAsync(params: {
+    actorUid: string;
+    actorEmail: string;
+    targetUid: string;
+    targetEmail?: string;
+    scope: 'daily' | 'monthly' | 'both';
+    nowMs?: number;
+  }): Promise<ServerAuditLogRecord> {
+    return this.transactState(() => ({
+      dirty: true,
+      result: this.applyRecordTokenReset(params),
+    }));
+  }
+
+  private applyRecordAgentApprovalEvent(params: {
+    actorUid: string;
+    actorEmail?: string;
+    action: 'AGENT_APPROVAL_GRANTED' | 'AGENT_APPROVAL_CONSUMED' | 'AGENT_APPROVAL_REJECTED';
+    runId?: string | null;
+    stepId?: string | null;
+    tool: string;
+    details: string;
+    nowMs?: number;
+  }): ServerAuditLogRecord {
+    const target = [params.runId, params.stepId].filter(Boolean).join(':') || 'agent_step';
+    return this.appendAudit({
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail || '',
+      action: params.action,
+      targetUid: target,
+      targetEmail: sanitizeText(params.tool, 100),
+      details: params.details,
+      nowMs: params.nowMs,
+    });
   }
 
   public recordAgentApprovalEvent(params: {
@@ -356,18 +488,25 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): ServerAuditLogRecord {
     this.loadFromAdapter();
-    const target = [params.runId, params.stepId].filter(Boolean).join(':') || 'agent_step';
-    const audit = this.appendAudit({
-      actorUid: params.actorUid,
-      actorEmail: params.actorEmail || '',
-      action: params.action,
-      targetUid: target,
-      targetEmail: sanitizeText(params.tool, 100),
-      details: params.details,
-      nowMs: params.nowMs,
-    });
+    const audit = this.applyRecordAgentApprovalEvent(params);
     this.persistToDisk();
     return audit;
+  }
+
+  public async recordAgentApprovalEventAsync(params: {
+    actorUid: string;
+    actorEmail?: string;
+    action: 'AGENT_APPROVAL_GRANTED' | 'AGENT_APPROVAL_CONSUMED' | 'AGENT_APPROVAL_REJECTED';
+    runId?: string | null;
+    stepId?: string | null;
+    tool: string;
+    details: string;
+    nowMs?: number;
+  }): Promise<ServerAuditLogRecord> {
+    return this.transactState(() => ({
+      dirty: true,
+      result: this.applyRecordAgentApprovalEvent(params),
+    }));
   }
 
   public getPublicConfig(): ServerPublicConfig {
@@ -375,7 +514,7 @@ export class SecurityControlsStore {
     return { ...this.publicConfig };
   }
 
-  public updatePublicConfig(params: {
+  private applyUpdatePublicConfig(params: {
     actorUid: string;
     actorEmail: string;
     signupsEnabled: boolean;
@@ -383,7 +522,6 @@ export class SecurityControlsStore {
     maintenanceMessage: string;
     nowMs?: number;
   }): { config: ServerPublicConfig; audit: ServerAuditLogRecord } {
-    this.loadFromAdapter();
     this.publicConfig = {
       signupsEnabled: params.signupsEnabled !== false,
       maintenanceMode: params.maintenanceMode === true,
@@ -400,8 +538,35 @@ export class SecurityControlsStore {
       details: `signupsEnabled=${this.publicConfig.signupsEnabled}, maintenanceMode=${this.publicConfig.maintenanceMode}`,
       nowMs: params.nowMs,
     });
+    return { config: { ...this.publicConfig }, audit };
+  }
+
+  public updatePublicConfig(params: {
+    actorUid: string;
+    actorEmail: string;
+    signupsEnabled: boolean;
+    maintenanceMode: boolean;
+    maintenanceMessage: string;
+    nowMs?: number;
+  }): { config: ServerPublicConfig; audit: ServerAuditLogRecord } {
+    this.loadFromAdapter();
+    const result = this.applyUpdatePublicConfig(params);
     this.persistToDisk();
-    return { config: this.getPublicConfig(), audit };
+    return result;
+  }
+
+  public async updatePublicConfigAsync(params: {
+    actorUid: string;
+    actorEmail: string;
+    signupsEnabled: boolean;
+    maintenanceMode: boolean;
+    maintenanceMessage: string;
+    nowMs?: number;
+  }): Promise<{ config: ServerPublicConfig; audit: ServerAuditLogRecord }> {
+    return this.transactState(() => ({
+      dirty: true,
+      result: this.applyUpdatePublicConfig(params),
+    }));
   }
 
   public getAuditLogs(limitCount = 100): ServerAuditLogRecord[] {

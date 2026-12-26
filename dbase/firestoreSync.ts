@@ -46,6 +46,7 @@ import {
   MemoryItem,
   ProjectItem,
 } from '../frontend/types';
+import { validateEmbeddingVector } from '../frontend/utils/memoryEngine';
 
 export function sanitizeDocId(raw: string, fallbackPrefix = 'id'): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
@@ -934,7 +935,7 @@ export async function loadCloudMemories(user: User): Promise<MemoryItem[]> {
         title: String(data.title || 'Untitled'),
         content: String(data.content || ''),
         priority: typeof data.priority === 'number' ? data.priority : 3,
-        embedding: Array.isArray(data.embedding) ? data.embedding : undefined,
+        embedding: validateEmbeddingVector(data.embedding),
         updatedAt: 'Synced',
       }));
   } catch (error) {
@@ -953,9 +954,7 @@ export async function upsertCloudMemory(user: User, memory: MemoryItem): Promise
   const safeTitle = memory.title.trim().slice(0, 160) || 'Memory';
   const safeContent = memory.content.trim().slice(0, 4000) || 'Empty';
   const safePriority = Math.min(5, Math.max(1, Math.round(memory.priority ?? 3)));
-  const safeEmbedding = Array.isArray(memory.embedding)
-    ? memory.embedding.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(0, 3072)
-    : undefined;
+  const safeEmbedding = validateEmbeddingVector(memory.embedding);
 
   const updateData = {
     category: memory.category,
