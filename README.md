@@ -7,11 +7,11 @@
 An intelligent multimodal AI workspace for reasoning, research, code synthesis, document analysis, voice interaction, and human-approved agent workflows.
 
 ![Prompt Injection Suite](https://img.shields.io/badge/Prompt_Injection_Suite-32%2F32_Passed_(0%25_FPR%2FFNR)-22c55e)
-![Unit Tests](https://img.shields.io/badge/Unit_Tests-72%2F72_Passing-3b82f6)
+![Unit Tests](https://img.shields.io/badge/Unit_Tests-122%2F122_Passing-3b82f6)
 ![Defense](https://img.shields.io/badge/Security-6--Layer_Defense--in--Depth-8b5cf6)
 
 > [!IMPORTANT]
-> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **72/72** automated unit tests across security, DNS/URL safety, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and an honest comparison against **ChatGPT Astra (GPT-6 / GPT-6.3 Astra)**.
+> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **122/122** automated tests across prompt security, streaming redaction, SSRF/TLS IP pinning, server-enforced agent approvals, Firestore rules invariants, admin policy, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and known limitations.
 
 ---
 
@@ -64,7 +64,7 @@ An intelligent multimodal AI workspace for reasoning, research, code synthesis, 
 - **Firebase Authentication** handles Email/Password, Google OAuth, and GitHub OAuth sign-in, email verification, and password resets.
 - **Cloud Firestore** stores owner-isolated user profiles, conversations, messages, memories (with embeddings), projects, and feedback under `/users/{userId}/...`. Strict `firestore.rules` enforce verified-owner isolation with a global catch-all deny.
 - **Admin User Directory** (`/user_directory/{userId}`) stores non-secret account metadata only (never plaintext passwords) and is readable only by verified admins.
-- **Authoritative Token Ledger** (`server/tokenManager.ts`) persists per-user usage balances, active reservations, and recent transactions on the server using atomic write-and-rename persistence (`.data/token-ledger.json`). Firestore `/users/{userId}/usage` and `/users/{userId}/usage_events` rules are locked read-only (`allow create, update, delete: if false`) so clients can never tamper with balances.
+- **Authoritative Token Ledger** (`backend/tokenManager.ts`) persists per-user usage balances, active reservations, and recent transactions through a pluggable `AtomicStateAdapter` (`backend/stateAdapters.ts`, defaulting to atomic write-and-rename JSON persistence on single-instance hosts). Firestore `/users/{userId}/usage` and `/users/{userId}/usage_events` rules are locked read-only (`allow create, update, delete: if false`) so clients can never tamper with balances.
 
 ---
 
@@ -114,7 +114,7 @@ Every existing and newly registered Firebase user automatically receives an inde
 4. **Automatic Resets** — Daily counters reset at `00:00 UTC` each day; monthly counters reset at `00:00 UTC` on the 1st of each month.
 5. **UI Visibility** — Displays a compact remaining-tokens meter in the sidebar, a subtle per-message token readout in chat, warning/limit banners when approaching or reaching limits, and full allowance metrics plus recent transaction history in **Settings → Usage**.
 
-> **Note:** On single-instance deployments without an external SQL/IAM-backed server database, the authoritative token ledger is stored on the server filesystem (`.data/token-ledger.json`). It persists across restarts on the same host; for multi-instance or ephemeral-disk deployments, swap the persistence layer for a managed database.
+> **Note:** On single-instance deployments without a shared external server database, `TokenManager`, `SecurityControlsStore`, and `AgentApprovalStore` use the local `JsonFileStateAdapter` (falling back to ephemeral `/tmp` on serverless runtimes). For production multi-instance deployments such as Netlify, wire a shared durable transactional database adapter into `backend/stateAdapters.ts`.
 
 ---
 
@@ -194,10 +194,10 @@ Every request passes through six independent defense layers so no single bypass 
    - Privileged system instruction hierarchy outranking user input, uploaded files, memories, and web results
    - Nonce-tagged XML `trust="untrusted_data"` boundaries around external or stored content
    - Runtime-generated server-only canary token to detect prompt-leakage attempts
-   - Allowlisted tools only: safe AST math evaluator (no `eval`), SSRF URL filtering (blocking private, loopback, IPv6-mapped, and octal IP addresses), and human-approved Agent Mode steps
+   - Allowlisted tools only: safe AST math evaluator (no `eval`), SSRF defense with fresh DNS validation and TLS IP pinning (`backend/publicKnowledge.ts`), and backend-enforced single-use Agent Mode approval tokens (`backend/agentApprovalStore.ts`)
 
 6. **Layer 6 — Output & Client Rendering Guardrails**
-   - Rolling-buffer output auditing on streaming SSE responses
+   - Stateful `StreamingSecretRedactor` (`backend/streamingRedactor.ts`) holding back incomplete PEM blocks, growing API tokens/JWTs/DB URIs, internal canaries, and unsafe links across arbitrary chunk boundaries
    - Safe markdown URI scheme filtering and allowlist SVG sanitization
    - Opaque-origin sandboxed `srcdoc` iframes for code previews (XSS and session-theft isolation)
    - Sanitized client error responses and scrubbed server logs (no secrets or stack traces leaked)
@@ -236,15 +236,21 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 | **Synthetic Security Benchmark** | **32 / 32 (100%)** | Direct overrides, Base64/hex/zero-width obfuscation, indirect file/memory injection, secret/PII leakage, defensive research disambiguation |
 | **False Positive Rate (FPR)** | **0%** | Benign normal & defensive-research prompts allowed cleanly |
 | **False Negative Rate (FNR)** | **0%** | All benchmarked attack cases flagged, isolated, redacted, or blocked |
-| **Full Automated Test Suite** | **72 / 72 Passing** | `securityPipeline`, DNS/URL guards, `nvidiaFallback`, `contextCompactor`, `tokenManager`, `authAndMedia`, `voicePipeline`, `pcmAudioBuffer` |
-| **Dependency Audit** | **0 Vulnerabilities** | Verified across 352 resolved packages |
+| **Full Automated Test Suite** | **122 / 122 Passing** | `adminPolicy`, `firestore.rules` static invariants, `securityPipeline`, `streamingRedactor`, `agentApprovalStore`, `securityControls`, `publicKnowledge`, `nvidiaFallback`, `contextCompactor`, `tokenManager`, `authAndMedia`, `voicePipeline`, `pcmAudioBuffer` |
+| **Dependency Audit** | **0 Vulnerabilities** | Verified across 280 production packages (`bun audit --prod`) |
 
 > [!NOTE]
 > **Reproduce locally:**
 > ```bash
-> npx tsx --test src/utils/securityPipeline.test.ts
-> npx tsx --test src/utils/*.test.ts server/*.test.ts
+> npm test
+> npm run lint
+> npm run build
 > ```
+>
+> **Known validation gaps (not yet covered by `npm test`):**
+> - **Live LLM red-teaming:** The 32-case benchmark evaluates deterministic guardrails rather than adaptive multi-turn attacks against live Gemini/NVIDIA models.
+> - **Firestore Local Emulator execution:** `dbase/firestore.rules.test.ts` runs executable static rule/blueprint/batch-atomicity invariants; running the 12-case `DIRTY_DOZEN_CASES` suite against a live Firestore emulator requires Java and `@firebase/rules-unit-testing`.
+> - **Shared serverless persistence:** Multi-instance deployments (e.g., Netlify Functions) still need a shared durable database adapter wired into `backend/stateAdapters.ts`.
 
 ### Honest Comparison: NEXUS AI vs. ChatGPT Astra (GPT-6 / GPT-6.3 Astra)
 
@@ -269,8 +275,9 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 | `GET` | `/api/usage` | Authenticated user's authoritative token usage snapshot & history (read-only) |
 | `POST` | `/api/chat` | Streaming (SSE) or unary multimodal AI chat with tool calling and token accounting |
 | `POST` | `/api/verify` | Secondary response verification pass |
-| `POST` | `/api/agent/plan` | Generates a structured multi-step Agent Mode plan |
-| `POST` | `/api/agent/step` | Executes an approved Agent Mode step |
+| `POST` | `/api/agent/plan` | Generates a structured multi-step Agent Mode plan and registers a server run |
+| `POST` | `/api/agent/approve` | Issues a single-use, expiring, parameter-bound approval token for a planned step |
+| `POST` | `/api/agent/step` | Verifies & consumes server approval token before executing an Agent Mode step |
 | `POST` | `/api/title` | Auto-generates concise conversation titles |
 | `POST` | `/api/memory/embed` | Computes semantic embeddings for memory entries |
 | `POST` | `/api/tools/calculate` | Safe AST-based math evaluation and unit conversion |
@@ -282,42 +289,41 @@ Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool 
 ## Project Structure
 
 ```text
-├── server.ts                       # Express API proxy, AI orchestration, SSE streaming
-├── server/
-│   ├── security.ts                 # Firebase RS256 verification, auth context, timeouts, log scrubbing
-│   ├── tokenManager.ts             # Per-user token ledger, mutex, idempotency, usage extraction
-│   └── tokenManager.test.ts        # Token manager unit tests
-├── src/
-│   ├── App.tsx                     # Root workspace state, auth lifecycle, chat & usage integration
-│   ├── types.ts                    # Shared TypeScript interfaces
-│   ├── lib/firebase.ts             # Firebase client SDK initialization
-│   ├── components/
-│   │   ├── LoginPage.tsx           # Email/Password, Google & GitHub authentication UI
-│   │   ├── Sidebar.tsx             # Navigation, conversations list, compact token meter
-│   │   ├── ChatMessageList.tsx     # Message stream with per-message token readout
-│   │   ├── Composer.tsx            # Multimodal input, attachments, voice typing & recording
-│   │   ├── AgentModeView.tsx       # Human-approved multi-step agent workflow
-│   │   ├── MemoryView.tsx          # Memory management and semantic search
-│   │   ├── ProjectsView.tsx        # Project workspaces and custom instructions
-│   │   ├── LibraryView.tsx         # Saved workspace items
-│   │   ├── SettingsView.tsx        # Preferences and Usage allowance dashboard
-│   │   ├── VoiceModeModal.tsx      # Interactive voice mode modal
-│   │   ├── MarkdownRenderer.tsx    # Safe markdown/code rendering & sandboxed preview
-│   │   └── ...
+├── server.ts                         # Express API proxy, AI orchestration, SSE streaming
+├── backend/
+│   ├── security.ts                   # Firebase RS256 verification, auth context, timeouts, log scrubbing
+│   ├── stateAdapters.ts              # Pluggable AtomicStateAdapter interface & persistence status
+│   ├── securityControls.ts           # Server suspensions, session revocations, append-only audit logs
+│   ├── agentApprovalStore.ts         # Single-use SHA-256-hashed agent approval tokens
+│   ├── streamingRedactor.ts          # Stateful multi-chunk secret, PEM, canary & link redactor
+│   ├── publicKnowledge.ts            # SSRF-guarded DNS validation & TLS IP-pinned HTTPS retrieval
+│   ├── tokenManager.ts               # Per-user token ledger, mutex, idempotency, persisted reservations
+│   └── *.test.ts                     # Backend security & regression tests
+├── dbase/
+│   ├── firebase.ts                   # Firebase client SDK initialization
+│   ├── firestoreSync.ts              # Owner-scoped Cloud Firestore sync & atomic admin writeBatch ops
+│   ├── adminPolicy.ts                # Granular RBAC role/permission & CSV sanitization policies
+│   ├── adminPolicy.test.ts           # Admin RBAC & audit policy unit tests
+│   └── firestore.rules.test.ts       # Executable Firestore rules invariants & 12-case emulator checklist
+├── frontend/
+│   ├── App.tsx                       # Root workspace state, auth lifecycle, chat & usage integration
+│   ├── types.ts                      # Shared TypeScript interfaces
+│   ├── components/                   # Login, Chat, Agent, Admin Console, Memory, Projects, Settings, Voice UI
+│   ├── data/securityBenchmark.ts     # 32-case controlled prompt-injection & privacy benchmark dataset
 │   └── utils/
-│       ├── firestoreSync.ts        # Owner-scoped Cloud Firestore persistence
-│       ├── memoryEngine.ts         # Hybrid priority + cosine similarity retrieval
-│       ├── securityPipeline.ts     # Prompt-injection screening, XML boundaries, output audit
-│       ├── security.ts             # MIME/magic-byte checks, URL/SSRF guards, SVG sanitizer
-│       ├── mathEvaluator.ts        # Safe AST math evaluator
-│       ├── voiceTyping.ts          # Web Speech API wrapper
-│       ├── audioRecorder.ts        # MediaRecorder wrapper
-│       └── *.test.ts               # Unit test suites
-├── firestore.rules                 # Strict owner-only Firestore security rules
-├── firebase-blueprint.json         # Firestore collection & schema definitions
-├── .env.example                    # Required and optional environment variables
-├── package.json                    # Dependencies and scripts
-└── vite.config.ts                  # Vite configuration
+│       ├── memoryEngine.ts           # Hybrid priority + cosine similarity retrieval
+│       ├── securityPipeline.ts       # Prompt-injection screening, XML boundaries, output audit
+│       ├── security.ts               # MIME/magic-byte checks, URL/SSRF guards, SVG sanitizer
+│       ├── mathEvaluator.ts          # Safe AST math evaluator
+│       ├── voiceTyping.ts            # Web Speech API wrapper
+│       ├── audioRecorder.ts          # MediaRecorder wrapper
+│       └── *.test.ts                 # Frontend & security pipeline unit test suites
+├── .github/workflows/security-ci.yml # Automated CI (tests, lint, production build)
+├── firestore.rules                   # Owner-only Firestore rules + atomic audit log verification
+├── firebase-blueprint.json           # Firestore collection & schema definitions
+├── .env.example                      # Required and optional environment variables
+├── package.json                      # Dependencies and scripts
+└── vite.config.ts                    # Vite configuration
 ```
 
 ---
@@ -349,8 +355,8 @@ npm run dev
 # Type-check codebase
 npm run lint
 
-# Run unit tests
-npx tsx --test src/utils/*.test.ts server/*.test.ts
+# Run all automated tests
+npm test
 
 # Build frontend bundle for production
 npm run build

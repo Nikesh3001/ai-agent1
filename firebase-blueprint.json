@@ -206,7 +206,7 @@
     },
     "AdminAuditLogRecord": {
       "title": "AdminAuditLogRecord",
-      "description": "Immutable chronological log of administrative actions for accountability and auditing.",
+      "description": "Immutable chronological log of Firestore administrative actions committed atomically with their target mutations. Server-only actions (SESSION_REVOKED, TOKENS_RESET) are recorded exclusively by the Express backend.",
       "type": "object",
       "properties": {
         "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -215,11 +215,8 @@
           "type": "string",
           "enum": [
             "USER_DELETED",
-            "BULK_UNVERIFIED_DELETED",
             "USER_SUSPENDED",
             "USER_RESTORED",
-            "SESSION_REVOKED",
-            "TOKENS_RESET",
             "ADMIN_GRANTED",
             "ADMIN_ROLE_UPDATED",
             "ADMIN_REVOKED",

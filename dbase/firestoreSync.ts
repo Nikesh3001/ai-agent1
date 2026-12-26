@@ -12,6 +12,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
@@ -480,34 +481,36 @@ function makeAuditLogId(): string {
   return `log_${Date.now()}_${rand}`.slice(0, 128);
 }
 
-export async function writeAdminAuditLog(
+type AtomicFirestoreAuditAction =
+  | 'USER_DELETED'
+  | 'USER_SUSPENDED'
+  | 'USER_RESTORED'
+  | 'ADMIN_GRANTED'
+  | 'ADMIN_ROLE_UPDATED'
+  | 'ADMIN_REVOKED'
+  | 'SETTINGS_UPDATED';
+
+function queueAtomicAuditLog(
+  batch: ReturnType<typeof writeBatch>,
   adminUser: User,
+  actorEmail: string,
   entry: {
-    action: AdminActionType;
-    targetUid?: string;
+    action: AtomicFirestoreAuditAction;
+    targetUid: string;
     targetEmail?: string;
     details: string;
   }
-): Promise<void> {
-  if (!adminUser || !adminUser.uid || !adminUser.emailVerified) return;
+): void {
   const logId = makeAuditLogId();
-  const path = `admin_audit_logs/${logId}`;
-  const actorEmail = await resolveVerifiedActorEmail(adminUser);
-  if (!actorEmail) return;
-  try {
-    await setDoc(doc(db, 'admin_audit_logs', logId), {
-      actorUid: sanitizeDocId(adminUser.uid, 'admin'),
-      actorEmail: actorEmail.slice(0, 254),
-      action: entry.action,
-      targetUid: String(entry.targetUid || '').slice(0, 128),
-      targetEmail: String(entry.targetEmail || '').slice(0, 254),
-      details: sanitizeAdminNote(entry.details, 500),
-      createdAt: serverTimestamp(),
-    });
-  } catch (error) {
-    // Do not mask primary admin op result if audit log write fails transiently, but report cleanly.
-    console.error('[NEXUS Admin Audit] Could not record audit log:', path, error);
-  }
+  batch.set(doc(db, 'admin_audit_logs', logId), {
+    actorUid: sanitizeDocId(adminUser.uid, 'admin'),
+    actorEmail: actorEmail.slice(0, 254),
+    action: entry.action,
+    targetUid: String(entry.targetUid || '').slice(0, 128),
+    targetEmail: String(entry.targetEmail || '').slice(0, 254),
+    details: sanitizeAdminNote(entry.details, 500),
+    createdAt: serverTimestamp(),
+  });
 }
 
 export async function loadAdminUserControls(adminUser: User): Promise<Record<string, AdminControlRow>> {
@@ -581,7 +584,8 @@ export async function setAdminUserSuspended(
   const safeTargetEmail = (target.email || '').trim().slice(0, 254);
 
   try {
-    await setDoc(doc(db, 'admin_user_controls', target.uid), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admin_user_controls', target.uid), {
       uid: target.uid,
       targetEmail: safeTargetEmail,
       suspended: suspended === true,
@@ -589,12 +593,13 @@ export async function setAdminUserSuspended(
       updatedBy: actorEmail.slice(0, 254),
       updatedAt: serverTimestamp(),
     });
-    await writeAdminAuditLog(adminUser, {
+    queueAtomicAuditLog(batch, adminUser, actorEmail, {
       action: suspended ? 'USER_SUSPENDED' : 'USER_RESTORED',
       targetUid: target.uid,
       targetEmail: safeTargetEmail,
       details: safeNote || (suspended ? 'Account suspended by admin' : 'Account restored by admin'),
     });
+    await batch.commit();
     return {
       uid: target.uid,
       targetEmail: safeTargetEmail,
@@ -611,7 +616,7 @@ export async function setAdminUserSuspended(
 export async function deleteAdminUserDirectoryEntry(
   adminUser: User,
   target: { uid: string; email: string },
-  skipAuditLog = false
+  detailsOverride?: string
 ): Promise<void> {
   const guard = canDeleteTargetUser({
     actorUid: adminUser.uid,
@@ -624,18 +629,22 @@ export async function deleteAdminUserDirectoryEntry(
   }
 
   const path = `user_directory/${target.uid}`;
+  const actorEmail = await resolveVerifiedActorEmail(adminUser);
+  if (!actorEmail) {
+    throw new Error('Verified admin email claim is required.');
+  }
   try {
-    await deleteDoc(doc(db, 'user_directory', target.uid));
-    // Also remove any associated admin control note if present
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'user_directory', target.uid));
+    queueAtomicAuditLog(batch, adminUser, actorEmail, {
+      action: 'USER_DELETED',
+      targetUid: target.uid,
+      targetEmail: target.email,
+      details: detailsOverride || 'Removed directory and control record from Firestore.',
+    });
+    await batch.commit();
+    // Best-effort cleanup of optional control record outside the batch so missing docs never abort deletion
     await deleteDoc(doc(db, 'admin_user_controls', target.uid)).catch(() => undefined);
-    if (!skipAuditLog) {
-      await writeAdminAuditLog(adminUser, {
-        action: 'USER_DELETED',
-        targetUid: target.uid,
-        targetEmail: target.email,
-        details: 'Removed directory and control record from Firestore.',
-      });
-    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -684,17 +693,19 @@ export async function saveAdminPlatformSettings(
   const cleaned = sanitizePlatformSettings(input);
   const actorEmail = await resolveVerifiedActorEmail(adminUser);
   try {
-    await setDoc(doc(db, 'admin_settings', 'platform'), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admin_settings', 'platform'), {
       ...cleaned,
       updatedBy: actorEmail.slice(0, 254),
       updatedAt: serverTimestamp(),
     });
-    await writeAdminAuditLog(adminUser, {
+    queueAtomicAuditLog(batch, adminUser, actorEmail, {
       action: 'SETTINGS_UPDATED',
       targetUid: 'platform',
       targetEmail: '',
       details: `signups=${cleaned.signupsEnabled}, maintenance=${cleaned.maintenanceMode}, dailyRef=${cleaned.defaultDailyTokens}, monthlyRef=${cleaned.defaultMonthlyTokens}`,
     });
+    await batch.commit();
     return {
       ...cleaned,
       updatedBy: actorEmail,
@@ -759,7 +770,8 @@ export async function grantAdminRole(
   const actorEmail = await resolveVerifiedActorEmail(superAdminUser);
   const nowMs = Date.now();
   try {
-    await setDoc(doc(db, 'admin_roles', targetUid), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admin_roles', targetUid), {
       uid: targetUid,
       email: targetEmail.slice(0, 254),
       role,
@@ -769,12 +781,13 @@ export async function grantAdminRole(
       updatedBy: actorEmail.slice(0, 254),
       updatedAt: serverTimestamp(),
     });
-    await writeAdminAuditLog(superAdminUser, {
+    queueAtomicAuditLog(batch, superAdminUser, actorEmail, {
       action: 'ADMIN_GRANTED',
       targetUid,
       targetEmail,
       details: `Role=${formatRoleLabel(role)}; permissions=[${summarizePermissions(permissions)}]`,
     });
+    await batch.commit();
     return {
       uid: targetUid,
       email: targetEmail,
@@ -814,18 +827,20 @@ export async function updateAdminRolePermissions(
   const actorEmail = await resolveVerifiedActorEmail(superAdminUser);
   const nowMs = Date.now();
   try {
-    await updateDoc(doc(db, 'admin_roles', existingRole.uid), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admin_roles', existingRole.uid), {
       role: nextRole,
       permissions: nextPermissions,
       updatedBy: actorEmail.slice(0, 254),
       updatedAt: serverTimestamp(),
     });
-    await writeAdminAuditLog(superAdminUser, {
+    queueAtomicAuditLog(batch, superAdminUser, actorEmail, {
       action: 'ADMIN_ROLE_UPDATED',
       targetUid: existingRole.uid,
       targetEmail: existingRole.email,
       details: `Role=${formatRoleLabel(nextRole)}; permissions=[${summarizePermissions(nextPermissions)}]`,
     });
+    await batch.commit();
     return {
       ...existingRole,
       role: nextRole,
@@ -853,14 +868,20 @@ export async function revokeAdminRole(
     throw new Error(guard.reason || 'Unable to revoke admin role.');
   }
   const path = `admin_roles/${targetUid}`;
+  const actorEmail = await resolveVerifiedActorEmail(superAdminUser);
+  if (!actorEmail) {
+    throw new Error('Verified Super Admin email claim is required.');
+  }
   try {
-    await deleteDoc(doc(db, 'admin_roles', targetUid));
-    await writeAdminAuditLog(superAdminUser, {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'admin_roles', targetUid));
+    queueAtomicAuditLog(batch, superAdminUser, actorEmail, {
       action: 'ADMIN_REVOKED',
       targetUid,
       targetEmail,
       details: 'Revoked delegated Admin Console privileges.',
     });
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

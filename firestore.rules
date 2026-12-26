@@ -146,11 +146,8 @@ service cloud.firestore {
         && data.actorEmail == request.auth.token.email
         && data.action in [
           'USER_DELETED',
-          'BULK_UNVERIFIED_DELETED',
           'USER_SUSPENDED',
           'USER_RESTORED',
-          'SESSION_REVOKED',
-          'TOKENS_RESET',
           'ADMIN_GRANTED',
           'ADMIN_ROLE_UPDATED',
           'ADMIN_REVOKED',
@@ -160,6 +157,66 @@ service cloud.firestore {
         && data.targetEmail is string && data.targetEmail.size() <= 254
         && data.details is string && data.details.size() <= 500
         && data.createdAt is timestamp;
+    }
+
+    // Prevents delegated admins (or read-only auditors) from forging audit events:
+    // every client-written log must match both the caller's exact permission AND the
+    // real document mutation committed atomically in the same writeBatch.
+    // Server-only actions (SESSION_REVOKED, TOKENS_RESET) are recorded exclusively by
+    // the Express backend and rejected from direct client writes here.
+    function isAuthorizedAtomicAuditEvent(data) {
+      return (
+        data.action == 'USER_DELETED'
+        && hasAdminPermission('deleteUsers')
+        && isValidId(data.targetUid)
+        && exists(/databases/$(database)/documents/user_directory/$(data.targetUid))
+        && !existsAfter(/databases/$(database)/documents/user_directory/$(data.targetUid))
+      ) || (
+        data.action == 'USER_SUSPENDED'
+        && hasAdminPermission('suspendUsers')
+        && isValidId(data.targetUid)
+        && existsAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid))
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.suspended == true
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.updatedBy == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.updatedAt == request.time
+      ) || (
+        data.action == 'USER_RESTORED'
+        && hasAdminPermission('suspendUsers')
+        && isValidId(data.targetUid)
+        && existsAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid))
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.suspended == false
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.updatedBy == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/admin_user_controls/$(data.targetUid)).data.updatedAt == request.time
+      ) || (
+        data.action == 'SETTINGS_UPDATED'
+        && hasAdminPermission('manageSettings')
+        && data.targetUid == 'platform'
+        && existsAfter(/databases/$(database)/documents/admin_settings/platform)
+        && getAfter(/databases/$(database)/documents/admin_settings/platform).data.updatedBy == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/admin_settings/platform).data.updatedAt == request.time
+      ) || (
+        data.action == 'ADMIN_GRANTED'
+        && isSuperAdmin()
+        && isValidId(data.targetUid)
+        && !exists(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+        && existsAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+        && getAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid)).data.grantedAt == request.time
+        && getAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid)).data.updatedAt == request.time
+      ) || (
+        data.action == 'ADMIN_ROLE_UPDATED'
+        && isSuperAdmin()
+        && isValidId(data.targetUid)
+        && exists(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+        && existsAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+        && getAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid)).data.updatedBy == request.auth.token.email
+        && getAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid)).data.updatedAt == request.time
+      ) || (
+        data.action == 'ADMIN_REVOKED'
+        && isSuperAdmin()
+        && isValidId(data.targetUid)
+        && exists(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+        && !existsAfter(/databases/$(database)/documents/admin_roles/$(data.targetUid))
+      );
     }
 
     function isValidDirectoryEntry(data, userId) {
@@ -363,9 +420,9 @@ service cloud.firestore {
       allow get: if isValidId(logId) && hasAdminPermission('viewAudit');
       allow list: if hasAdminPermission('viewAudit');
       allow create: if isValidId(logId)
-        && isAdmin()
         && isValidAdminAuditLog(incoming())
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && isAuthorizedAtomicAuditEvent(incoming());
       allow update, delete: if false;
     }
 

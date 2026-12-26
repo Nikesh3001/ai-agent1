@@ -47,7 +47,6 @@ import {
   saveAdminPlatformSettings,
   setAdminUserSuspended,
   updateAdminRolePermissions,
-  writeAdminAuditLog,
 } from '../../dbase/firestoreSync';
 
 type AdminSubTab = 'users' | 'privileges' | 'operations' | 'audit';
@@ -466,17 +465,11 @@ export const AdminConsoleSection: React.FC<AdminConsoleSectionProps> = ({
         await deleteAdminUserDirectoryEntry(
           firebaseUser,
           { uid: candidate.uid, email: candidate.email },
-          true
+          'Bulk cleanup: removed unverified user directory record.'
         );
         removedIds.add(candidate.uid);
         removed += 1;
       }
-      await writeAdminAuditLog(firebaseUser, {
-        action: 'BULK_UNVERIFIED_DELETED',
-        targetUid: 'bulk',
-        targetEmail: '',
-        details: `Removed ${removed} unverified user directory record(s).`,
-      });
       setUsers((prev) => prev.filter((u) => !removedIds.has(u.uid)));
       setConfirmBulkUnverified(false);
       showNotice(`Deleted ${removed} unverified directory record${removed === 1 ? '' : 's'}.`);
