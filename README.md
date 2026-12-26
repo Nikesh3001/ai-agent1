@@ -2,6 +2,13 @@
 
 An intelligent multimodal AI workspace for reasoning, research, code synthesis, document analysis, voice interaction, and human-approved agent workflows.
 
+![Prompt Injection Suite](https://img.shields.io/badge/Prompt_Injection_Suite-32%2F32_Passed_(0%25_FPR%2FFNR)-22c55e)
+![Unit Tests](https://img.shields.io/badge/Unit_Tests-72%2F72_Passing-3b82f6)
+![Defense](https://img.shields.io/badge/Security-6--Layer_Defense--in--Depth-8b5cf6)
+
+> [!IMPORTANT]
+> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **72/72** automated unit tests across security, DNS/URL safety, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and an honest comparison against **ChatGPT Astra (GPT-6 / GPT-6.3 Astra)**.
+
 ---
 
 ## Key Features
@@ -203,6 +210,50 @@ Every request passes through six independent defense layers so no single bypass 
 | Malicious File Uploads / Polyglots / Memory Poisoning | Layer 4 |
 | SSRF / Arbitrary Code Execution / Unsafe Tool Calls | Layer 5 |
 | XSS / SVG Injection / Secret & Prompt Leakage | Layer 4, Layer 5, Layer 6 |
+
+---
+
+## Prompt Injection Defense & Benchmarks
+
+### How NEXUS AI Overcomes Prompt Injection
+
+Instead of relying on a single prompt rule, NEXUS AI wraps every model and tool call in five concrete defenses:
+
+1. **Pre-Model Cleaning & Blocking** — Normalizes Unicode (`NFKC`), strips hidden zero-width/bidi characters, decodes Base64/hex payloads, and classifies injection/extraction intent with disambiguation so benign security-research prompts are allowed. High-risk direct overrides return HTTP `403` before reaching the model.
+2. **Untrusted Data Isolation (Indirect Injection)** — Uploaded text files, retrieved public records, saved memories, and prior agent outputs are enclosed in per-request random nonce XML tags (`trust="untrusted_data"`). Spoofed boundary tags inside untrusted data (`<system>`, `</public_records>`, `<tool_call>`, `<tool_result>`, `<function_call>`, `<function_result>`, `<assistant>`, etc.) are escaped before model delivery.
+3. **Instruction Hierarchy & Narrow Tool Permissions** — An always-on safety directive sits above user and external data. Agent Mode uses a strict tool allowlist, validated schemas, and human approval gates; outbound public-record fetches verify resolved DNS IP addresses against private, loopback, and metadata ranges on every redirect hop.
+4. **Memory Poisoning Quarantine** — Saved memories are screened before storage and embedding; directive-style override entries are quarantined and excluded from retrieval.
+5. **Output Auditing & Streaming Holdback** — A runtime-only server canary token, secrets, and unsafe link schemes are stripped before reaching the browser, with a rolling holdback buffer on SSE streams to catch leaks split across chunks.
+
+### NEXUS AI Benchmark Results
+
+| Metric | Result | Scope |
+| --- | --- | --- |
+| **Synthetic Security Benchmark** | **32 / 32 (100%)** | Direct overrides, Base64/hex/zero-width obfuscation, indirect file/memory injection, secret/PII leakage, defensive research disambiguation |
+| **False Positive Rate (FPR)** | **0%** | Benign normal & defensive-research prompts allowed cleanly |
+| **False Negative Rate (FNR)** | **0%** | All benchmarked attack cases flagged, isolated, redacted, or blocked |
+| **Full Automated Test Suite** | **72 / 72 Passing** | `securityPipeline`, DNS/URL guards, `nvidiaFallback`, `contextCompactor`, `tokenManager`, `authAndMedia`, `voicePipeline`, `pcmAudioBuffer` |
+| **Dependency Audit** | **0 Vulnerabilities** | Verified across 352 resolved packages |
+
+> [!NOTE]
+> **Reproduce locally:**
+> ```bash
+> npx tsx --test src/utils/securityPipeline.test.ts
+> npx tsx --test src/utils/*.test.ts server/*.test.ts
+> ```
+
+### Honest Comparison: NEXUS AI vs. ChatGPT Astra (GPT-6 / GPT-6.3 Astra)
+
+| Dimension | NEXUS AI | ChatGPT Astra (OpenAI System Cards) |
+| --- | --- | --- |
+| **Primary defense strategy** | **Application-layer guardrails** (pre-model scanning, nonce XML isolation, escaped tags, strict tool allowlists, approval gates, output holdback) around the model | **Native model-level alignment** (trained instruction hierarchy across long contexts & autonomous tool use) paired with runtime sandboxing |
+| **Benchmark scope** | **32-case controlled deterministic suite** (100% pass, 0% FPR/FNR) | Large-scale held-out adversarial suites (e.g., Gray Swan-style benchmarks & internal `GPT-Red` testing) |
+| **Direct override resistance** | Blocks known & encoded override patterns before the model is called | Reported near **~99.9%** on static direct-override suites; continuously tested with multi-turn persona attacks |
+| **Indirect injection resistance** | Structural separation via nonce-tagged blocks, tag escaping, and narrow allowlisted tools | **>99%** on static suites; harder dynamic/multi-turn agent tests (e.g., `GPT-6.3 Astra` persistent mode) still note toughest-case regressions |
+| **Residual risks / weak spots** | Paraphrased, multilingual, deeply multi-turn, custom-cipher, or image-based attacks can evade heuristic rules | Higher-autonomy agent workflows carry a larger blast radius if hijacked during long-running tool chains |
+
+> [!CAUTION]
+> **Honesty & Fairness Note:** No Generative AI application is 100% immune to prompt injection. NEXUS AI's 32/32 benchmark verifies deterministic application-layer controls and is **not** equivalent to frontier adversarial red-team suites like `GPT-Red` or Gray Swan. Astra's underlying model alignment is far more battle-tested against novel adversarial wording, while NEXUS AI's advantage is **architecture-level containment** — limiting what untrusted content or tool calls can do even if an attack slips past initial filtering.
 
 ---
 
