@@ -122,4 +122,17 @@ describe('SecurityControlsStore', () => {
     assert.equal(logsOnA[0].targetUid, 'run_123:step-1');
     assert.equal(instA.getSummary().persistence.crossInstanceSafe, true);
   });
+
+  it('scrubs nvapi keys, Supabase secret keys, and JWT tokens from error logs', async () => {
+    const { scrubLogMessage } = await import('./security.ts');
+    const raw =
+      'Auth failed nvapi-AbCdEf12345678901234 sb_secret_XyZ9876543210 eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.abc123def456';
+    const scrubbed = scrubLogMessage(raw);
+    assert.doesNotMatch(scrubbed, /nvapi-AbCdEf/);
+    assert.doesNotMatch(scrubbed, /sb_secret_XyZ/);
+    assert.doesNotMatch(scrubbed, /eyJhbGciOiJSUzI1NiJ9/);
+    assert.match(scrubbed, /\[REDACTED_KEY\]/);
+    assert.match(scrubbed, /\[REDACTED_JWT\]/);
+  });
 });
+

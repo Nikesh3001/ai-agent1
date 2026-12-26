@@ -816,6 +816,11 @@ export default function App() {
           }
         } finally {
           cancelPendingStreamUi();
+          try {
+            reader.releaseLock();
+          } catch {
+            // Stream may already be released or errored
+          }
         }
 
         updateAssistantMsg({
@@ -994,25 +999,40 @@ export default function App() {
     );
 
     if (isBrandNewConversation && promptText.split(/\s+/).length >= 3) {
+      const titleReqId =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `title-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       getAuthHeaders()
         .then((authHeaders) =>
           fetch('/api/title', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders },
-            body: JSON.stringify({ prompt: promptText, conversationId: targetConvId }),
+            headers: {
+              'Content-Type': 'application/json',
+              'x-request-id': titleReqId,
+              ...authHeaders,
+            },
+            body: JSON.stringify({
+              requestId: titleReqId,
+              prompt: promptText,
+              conversationId: targetConvId,
+            }),
           })
         )
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (data?.usage) {
+          if (!data) return;
+          if (data.usage) {
             setTokenUsage(data.usage as TokenUsageSnapshot);
           }
-          if (data?.title) {
+          if (typeof data.title === 'string' && data.title.trim()) {
             setConversations((prev) =>
               prev.map((c) => {
                 if (c.id !== targetConvId) return c;
                 const updated = { ...c, title: data.title };
-                if (cloudSyncUser) void upsertCloudConversation(cloudSyncUser, updated);
+                if (cloudSyncUser) {
+                  void upsertCloudConversation(cloudSyncUser, updated).catch(() => {});
+                }
                 return updated;
               })
             );

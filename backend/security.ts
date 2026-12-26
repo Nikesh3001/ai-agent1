@@ -22,7 +22,9 @@ const FIREBASE_CERTS_URL =
 
 let cachedCerts: Record<string, string> = {};
 let certsExpiresAt = 0;
+let lastForcedRefreshAt = 0;
 let certsInFlight: Promise<Record<string, string>> | null = null;
+const MIN_FORCE_REFRESH_INTERVAL_MS = 60_000;
 
 function decodeJwtSegment(seg: string): Record<string, unknown> | null {
   try {
@@ -34,12 +36,19 @@ function decodeJwtSegment(seg: string): Record<string, unknown> | null {
   }
 }
 
-async function getGoogleCerts(): Promise<Record<string, string>> {
-  if (Date.now() < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+async function getGoogleCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  if (forceRefresh && now - lastForcedRefreshAt < MIN_FORCE_REFRESH_INTERVAL_MS && Object.keys(cachedCerts).length > 0) {
     return cachedCerts;
   }
   if (certsInFlight) {
     return certsInFlight;
+  }
+  if (forceRefresh) {
+    lastForcedRefreshAt = now;
   }
   certsInFlight = (async () => {
     const controller = new AbortController();
@@ -102,8 +111,12 @@ export async function verifyFirebaseIdToken(token: string): Promise<{
   }
 
   try {
-    const certs = await getGoogleCerts();
-    const cert = certs[header.kid];
+    let certs = await getGoogleCerts();
+    let cert = certs[header.kid];
+    if (!cert) {
+      certs = await getGoogleCerts(true);
+      cert = certs[header.kid];
+    }
     if (!cert) return null;
 
     const sigInput = `${parts[0]}.${parts[1]}`;
@@ -228,7 +241,10 @@ export function scrubLogMessage(raw: string): string {
   return raw
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bnvapi-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bsb_secret_[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]')
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
     .replace(/Bearer\s+[A-Za-z0-9._-]{16,}/gi, 'Bearer [REDACTED]')
     .slice(0, 200);
 }

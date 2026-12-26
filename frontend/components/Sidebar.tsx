@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ActiveWorkspaceView, Conversation, TokenUsageSnapshot } from '../types';
 
 interface SidebarProps {
@@ -76,15 +76,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [profileMenuOpen]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const filtered = conversations.filter((conv) => {
-    if (!normalizedQuery) return true;
-    const titleMatch = conv.title.toLowerCase().includes(normalizedQuery);
-    const bodyMatch = conv.messages.some((m) => m.content.toLowerCase().includes(normalizedQuery));
-    return titleMatch || bodyMatch;
-  });
-
-  const pinnedChats = filtered.filter((c) => c.pinned);
-  const recentChats = filtered.filter((c) => !c.pinned);
+  const { pinnedChats, recentChats } = useMemo(() => {
+    const filtered = conversations.filter((conv) => {
+      if (!normalizedQuery) return true;
+      const titleMatch = conv.title.toLowerCase().includes(normalizedQuery);
+      const bodyMatch = conv.messages.some((m) => m.content.toLowerCase().includes(normalizedQuery));
+      return titleMatch || bodyMatch;
+    });
+    return {
+      pinnedChats: filtered.filter((c) => c.pinned),
+      recentChats: filtered.filter((c) => !c.pinned),
+    };
+  }, [conversations, normalizedQuery]);
 
   const initials =
     userName
@@ -92,7 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       .filter(Boolean)
       .slice(0, 2)
       .map((part) => part[0]?.toUpperCase() || '')
-      .join('') || 'EL';
+      .join('') || 'NA';
 
   const renderChatRow = (chat: Conversation, isPinned: boolean) => {
     const isActive =
@@ -291,7 +294,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </nav>
         )}
 
-        {filtered.length === 0 && (
+        {pinnedChats.length === 0 && recentChats.length === 0 && (
           <div className="px-2 py-3 text-xs text-on-surface-variant">
             {searchQuery.trim()
               ? `No conversations match “${searchQuery}”.`

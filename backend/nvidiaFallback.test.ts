@@ -168,3 +168,70 @@ test('buildNvidiaFallbackMessages preserves text attachments inside escaped untr
   assert.equal(result[1].content, 'Summary ready.');
 });
 
+test('completeWithNvidia rejects unsafe NVIDIA_BASE_URL overrides and scrubs upstream error secrets', async () => {
+  const prevKey = process.env.NVIDIA_API_KEY;
+  const prevBase = process.env.NVIDIA_BASE_URL;
+  try {
+    process.env.NVIDIA_API_KEY = 'nvapi-test-key-1234567890abcdef';
+    resetNvidiaStateForTests();
+
+    const unsafeUrls = [
+      'http://integrate.api.nvidia.com/v1',
+      'https://user:pass@integrate.api.nvidia.com/v1',
+      'https://127.0.0.1:8443/v1',
+      'https://0.0.0.0/v1',
+      'https://[::ffff:127.0.0.1]/v1',
+    ];
+
+    for (const unsafeUrl of unsafeUrls) {
+      process.env.NVIDIA_BASE_URL = unsafeUrl;
+      let capturedUrl = '';
+      const mockFetch: typeof fetch = async (url) => {
+        capturedUrl = String(url);
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      await completeWithNvidia({
+        systemInstruction: 'Test',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: mockFetch,
+      });
+      assert.equal(
+        capturedUrl,
+        'https://integrate.api.nvidia.com/v1/chat/completions',
+        `Expected unsafe URL ${unsafeUrl} to fall back to default`
+      );
+    }
+
+    delete process.env.NVIDIA_BASE_URL;
+    const secretErrFetch: typeof fetch = async () =>
+      new Response(
+        'Upstream rejected nvapi-secretKey1234567890 and sb_secret_abcd1234efgh5678 and eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.signatureVal',
+        { status: 500 }
+      );
+    await assert.rejects(
+      () =>
+        completeWithNvidia({
+          systemInstruction: 'Test',
+          messages: [{ role: 'user', content: 'hi' }],
+          fetchImpl: secretErrFetch,
+        }),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /nvapi-secretKey1234567890/);
+        assert.doesNotMatch(err.message, /sb_secret_abcd1234efgh5678/);
+        assert.doesNotMatch(err.message, /eyJhbGciOiJSUzI1NiJ9/);
+        assert.match(err.message, /\[REDACTED_KEY\]/);
+        assert.match(err.message, /\[REDACTED_JWT\]/);
+        return true;
+      }
+    );
+  } finally {
+    if (prevKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = prevKey;
+    if (prevBase === undefined) delete process.env.NVIDIA_BASE_URL;
+    else process.env.NVIDIA_BASE_URL = prevBase;
+    resetNvidiaStateForTests();
+  }
+});

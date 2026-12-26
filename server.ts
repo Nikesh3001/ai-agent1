@@ -396,6 +396,9 @@ function sanitizeIncomingMessages(
   return { ok: true, messages: sanitized };
 }
 
+const MAX_RATE_LIMIT_ENTRIES = 5_000;
+const MAX_CONCURRENCY_ENTRIES = 5_000;
+
 function createRateLimiter(maxRequests: number, windowMs: number) {
   const hits = new Map<string, number[]>();
   const sweep = setInterval(() => {
@@ -426,6 +429,10 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
       return;
     }
     recent.push(now);
+    if (!hits.has(key) && hits.size >= MAX_RATE_LIMIT_ENTRIES) {
+      const oldestKey = hits.keys().next().value;
+      if (oldestKey !== undefined) hits.delete(oldestKey);
+    }
     hits.set(key, recent);
     next();
   };
@@ -442,6 +449,13 @@ function createConcurrencyGuard(maxInFlight: number) {
       res.status(429).json({
         error: 'Too many concurrent requests in flight. Please wait for the current response to finish.',
         code: 'CONCURRENCY_LIMITED',
+      });
+      return;
+    }
+    if (!active.has(key) && active.size >= MAX_CONCURRENCY_ENTRIES) {
+      res.status(503).json({
+        error: 'Server is currently handling peak load. Please retry shortly.',
+        code: 'CONCURRENCY_CAPACITY_REACHED',
       });
       return;
     }
@@ -2804,6 +2818,22 @@ export function createApiApp(): express.Express {
         .trim();
       const parsed = JSON.parse(raw || '[]');
       const steps = validateAgentPlanPayload(parsed, SERVER_LEAK_PHRASES).slice(0, budget.maxSteps);
+      if (steps.length === 0) {
+        const released = await tokenManager.release({
+          userId: actorId,
+          requestId,
+          conversationId,
+          endpoint: 'agent_plan',
+          model: activePlanModel,
+          errorReason: 'EMPTY_PLAN',
+        });
+        res.status(502).json({
+          error: 'Planner returned an empty or invalid execution plan.',
+          usage: released.snapshot,
+        });
+        return;
+      }
+
       const usageMeta =
         extractGeminiInteractionUsage(interaction, activePlanModel) ||
         buildEstimatedUsage({ inputText: secEval.sanitizedPrompt, outputText: raw, model: activePlanModel });
@@ -2815,14 +2845,6 @@ export function createApiApp(): express.Express {
         usage: usageMeta,
         status: 'completed',
       });
-
-      if (steps.length === 0) {
-        res.status(502).json({
-          error: 'Planner returned an empty or invalid execution plan.',
-          usage: settled.snapshot,
-        });
-        return;
-      }
 
       const registeredRun = await agentApprovalStore.registerPlanRun({
         uid: actorId,

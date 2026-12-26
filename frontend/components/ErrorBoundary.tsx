@@ -15,16 +15,17 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    let message = error.message || 'An unexpected application error occurred.';
-    try {
-      const parsed = JSON.parse(message);
-      if (parsed && typeof parsed.error === 'string') {
-        message = `${parsed.error}${parsed.path ? ` (${parsed.operationType} on ${parsed.path})` : ''}`;
-      }
-    } catch {
-      // keep raw message
+    const raw = (error?.message || '').trim();
+    if (/permission|insufficient|unauthorized/i.test(raw)) {
+      return {
+        hasError: true,
+        message: 'Your session lost access to this workspace view. Please reload or sign in again.',
+      };
     }
-    return { hasError: true, message };
+    return {
+      hasError: true,
+      message: 'Something unexpected interrupted the workspace. Reload to resume where you left off.',
+    };
   }
 
   override componentDidCatch(error: Error) {

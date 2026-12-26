@@ -1,6 +1,8 @@
 import type { ProviderUsageMetadata } from './tokenManager';
+import { isPrivateOrLoopbackHost } from '../frontend/utils/security.ts';
 import { wrapUntrustedData } from '../frontend/utils/securityPipeline.ts';
 import { resolveNvidiaApiKey } from './envKeys.ts';
+import { scrubLogMessage } from './security.ts';
 
 export interface FallbackSourceAttachment {
   name?: string;
@@ -64,16 +66,12 @@ function resolveSafeNvidiaBaseUrl(): string {
   if (!raw) return DEFAULT_NVIDIA_BASE_URL;
   try {
     const parsed = new URL(raw);
-    const host = parsed.hostname.toLowerCase();
-    const isPrivateOrLocal =
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '169.254.169.254' ||
-      /^10\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-    if (parsed.protocol !== 'https:' || isPrivateOrLocal) {
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      isPrivateOrLoopbackHost(parsed.hostname)
+    ) {
       return DEFAULT_NVIDIA_BASE_URL;
     }
     return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
@@ -295,8 +293,9 @@ export async function completeWithNvidia(
     if (!res.ok) {
       recordNvidiaHttpError(res.status);
       const errText = await res.text().catch(() => '');
+      const safeDetail = errText ? scrubLogMessage(errText) : '';
       throw Object.assign(
-        new Error(`NVIDIA NIM returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`),
+        new Error(`NVIDIA NIM returned HTTP ${res.status}${safeDetail ? `: ${safeDetail}` : ''}`),
         { status: res.status, code: `NVIDIA_HTTP_${res.status}` }
       );
     }
@@ -350,8 +349,9 @@ export async function streamWithNvidia(
     if (!res.ok || !res.body) {
       recordNvidiaHttpError(res.status);
       const errText = await res.text().catch(() => '');
+      const safeDetail = errText ? scrubLogMessage(errText) : '';
       throw Object.assign(
-        new Error(`NVIDIA NIM stream failed with HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`),
+        new Error(`NVIDIA NIM stream failed with HTTP ${res.status}${safeDetail ? `: ${safeDetail}` : ''}`),
         { status: res.status || 502, code: `NVIDIA_HTTP_${res.status || 502}` }
       );
     }
