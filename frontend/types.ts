@@ -181,6 +181,9 @@ export interface AgentStep {
   description: string;
   tool: string;
   requiresApproval: boolean;
+  serverRequiresApproval?: boolean;
+  approvalId?: string;
+  approvalExpiresAt?: number;
   status: AgentStepStatus;
   output?: string;
   attempts?: number;
@@ -189,6 +192,7 @@ export interface AgentStep {
 
 export interface AgentRun {
   id: string;
+  serverRunId?: string;
   goal: string;
   status: 'idle' | 'planning' | 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'stopped' | 'unsupported';
   steps: AgentStep[];

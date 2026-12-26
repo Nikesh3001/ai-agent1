@@ -1,14 +1,23 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import {
+  type AtomicStateAdapter,
+  buildPersistenceStatus,
+  InMemoryStateAdapter,
+  JsonFileStateAdapter,
+  type PersistenceStatus,
+  resolveDefaultStatePath,
+  warnIfEphemeralServerless,
+} from './stateAdapters.ts';
 
 export type ServerAdminAuditAction =
   | 'USER_SUSPENDED'
   | 'USER_RESTORED'
   | 'TOKENS_RESET'
   | 'SESSION_REVOKED'
-  | 'SETTINGS_UPDATED';
+  | 'SETTINGS_UPDATED'
+  | 'AGENT_APPROVAL_GRANTED'
+  | 'AGENT_APPROVAL_CONSUMED'
+  | 'AGENT_APPROVAL_REJECTED';
 
 export interface ServerAuditLogRecord {
   id: string;
@@ -28,7 +37,7 @@ export interface ServerPublicConfig {
   maintenanceMessage: string;
 }
 
-interface PersistedSecurityState {
+export interface PersistedSecurityState {
   version: 1;
   suspendedUsers: Record<
     string,
@@ -70,7 +79,8 @@ function sanitizeText(raw: unknown, maxLen: number): string {
  * - Atomic append-only server-verified admin audit logs
  */
 export class SecurityControlsStore {
-  private readonly filePath: string | null;
+  private readonly adapter: AtomicStateAdapter<PersistedSecurityState>;
+  private readonly persistenceStatus: PersistenceStatus;
   private suspendedUsers = new Map<
     string,
     { targetEmail: string; note: string; updatedBy: string; updatedAtMs: number }
@@ -79,95 +89,107 @@ export class SecurityControlsStore {
   private publicConfig: ServerPublicConfig = { ...DEFAULT_PUBLIC_CONFIG };
   private auditLogs: ServerAuditLogRecord[] = [];
 
-  constructor(options?: { filePath?: string | null }) {
-    const isServerless = Boolean(
-      process.env.NETLIFY ||
-        process.env.AWS_LAMBDA_FUNCTION_NAME ||
-        process.env.LAMBDA_TASK_ROOT
-    );
-    const defaultPath = isServerless
-      ? path.join(os.tmpdir(), 'nexus-security-controls.json')
-      : path.resolve(process.cwd(), '.data', 'security-controls.json');
+  constructor(options?: {
+    filePath?: string | null;
+    adapter?: AtomicStateAdapter<PersistedSecurityState>;
+  }) {
+    if (options?.adapter) {
+      this.adapter = options.adapter;
+    } else if (options?.filePath === null) {
+      this.adapter = new InMemoryStateAdapter<PersistedSecurityState>();
+    } else if (typeof options?.filePath === 'string') {
+      this.adapter = new JsonFileStateAdapter<PersistedSecurityState>({
+        filePath: options.filePath,
+        isEphemeralTmp: false,
+        storeName: 'SecurityControlsStore',
+      });
+    } else {
+      const def = resolveDefaultStatePath('security-controls.json', 'nexus-security-controls.json');
+      this.adapter = new JsonFileStateAdapter<PersistedSecurityState>({
+        filePath: def.filePath,
+        isEphemeralTmp: def.isEphemeralTmp,
+        storeName: 'SecurityControlsStore',
+      });
+    }
 
-    this.filePath = options?.filePath === undefined ? defaultPath : options.filePath;
-    this.loadFromDisk();
+    this.persistenceStatus = buildPersistenceStatus(
+      this.adapter.mode,
+      'SecurityControlsStore',
+      this.adapter.crossInstanceSafe
+    );
+    warnIfEphemeralServerless(this.persistenceStatus, 'SecurityControlsStore');
+    this.loadFromAdapter();
   }
 
-  private loadFromDisk(): void {
-    if (!this.filePath) return;
-    try {
-      if (!fs.existsSync(this.filePath)) return;
-      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<PersistedSecurityState>;
-      if (raw.suspendedUsers && typeof raw.suspendedUsers === 'object') {
-        for (const [uid, entry] of Object.entries(raw.suspendedUsers)) {
-          if (!VALID_UID_RE.test(uid) || !entry || typeof entry !== 'object') continue;
-          this.suspendedUsers.set(uid, {
-            targetEmail: sanitizeText(entry.targetEmail, 254),
-            note: sanitizeText(entry.note, 500),
-            updatedBy: sanitizeText(entry.updatedBy, 254),
-            updatedAtMs: typeof entry.updatedAtMs === 'number' ? entry.updatedAtMs : 0,
-          });
-        }
+  public getPersistenceStatus(): PersistenceStatus {
+    return { ...this.persistenceStatus };
+  }
+
+  private hydrateFromSnapshot(raw: Partial<PersistedSecurityState> | null): void {
+    this.suspendedUsers.clear();
+    this.revokedBeforeSec.clear();
+    this.publicConfig = { ...DEFAULT_PUBLIC_CONFIG };
+    this.auditLogs = [];
+    if (!raw) return;
+
+    if (raw.suspendedUsers && typeof raw.suspendedUsers === 'object') {
+      for (const [uid, entry] of Object.entries(raw.suspendedUsers)) {
+        if (!VALID_UID_RE.test(uid) || !entry || typeof entry !== 'object') continue;
+        this.suspendedUsers.set(uid, {
+          targetEmail: sanitizeText(entry.targetEmail, 254),
+          note: sanitizeText(entry.note, 500),
+          updatedBy: sanitizeText(entry.updatedBy, 254),
+          updatedAtMs: typeof entry.updatedAtMs === 'number' ? entry.updatedAtMs : 0,
+        });
       }
-      if (raw.revokedBeforeSec && typeof raw.revokedBeforeSec === 'object') {
-        for (const [uid, ts] of Object.entries(raw.revokedBeforeSec)) {
-          if (!VALID_UID_RE.test(uid) || typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) {
-            continue;
-          }
-          this.revokedBeforeSec.set(uid, Math.floor(ts));
-        }
-      }
-      if (raw.publicConfig && typeof raw.publicConfig === 'object') {
-        this.publicConfig = {
-          signupsEnabled: raw.publicConfig.signupsEnabled !== false,
-          maintenanceMode: raw.publicConfig.maintenanceMode === true,
-          maintenanceMessage:
-            sanitizeText(raw.publicConfig.maintenanceMessage, 300) ||
-            DEFAULT_PUBLIC_CONFIG.maintenanceMessage,
-        };
-      }
-      if (Array.isArray(raw.auditLogs)) {
-        this.auditLogs = raw.auditLogs.slice(0, MAX_AUDIT_LOGS).map((log) => ({
-          id: sanitizeText(log.id, 128) || crypto.randomUUID(),
-          actorUid: sanitizeText(log.actorUid, 128),
-          actorEmail: sanitizeText(log.actorEmail, 254),
-          action: log.action,
-          targetUid: sanitizeText(log.targetUid, 128),
-          targetEmail: sanitizeText(log.targetEmail, 254),
-          details: sanitizeText(log.details, 500),
-          source: 'server' as const,
-          createdAtMs: typeof log.createdAtMs === 'number' ? log.createdAtMs : 0,
-        }));
-      }
-    } catch (err) {
-      console.error(
-        '[NEXUS SecurityControls] Failed to load state:',
-        err instanceof Error ? err.message : String(err)
-      );
     }
+    if (raw.revokedBeforeSec && typeof raw.revokedBeforeSec === 'object') {
+      for (const [uid, ts] of Object.entries(raw.revokedBeforeSec)) {
+        if (!VALID_UID_RE.test(uid) || typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) {
+          continue;
+        }
+        this.revokedBeforeSec.set(uid, Math.floor(ts));
+      }
+    }
+    if (raw.publicConfig && typeof raw.publicConfig === 'object') {
+      this.publicConfig = {
+        signupsEnabled: raw.publicConfig.signupsEnabled !== false,
+        maintenanceMode: raw.publicConfig.maintenanceMode === true,
+        maintenanceMessage:
+          sanitizeText(raw.publicConfig.maintenanceMessage, 300) ||
+          DEFAULT_PUBLIC_CONFIG.maintenanceMessage,
+      };
+    }
+    if (Array.isArray(raw.auditLogs)) {
+      this.auditLogs = raw.auditLogs.slice(0, MAX_AUDIT_LOGS).map((log) => ({
+        id: sanitizeText(log.id, 128) || crypto.randomUUID(),
+        actorUid: sanitizeText(log.actorUid, 128),
+        actorEmail: sanitizeText(log.actorEmail, 254),
+        action: log.action,
+        targetUid: sanitizeText(log.targetUid, 128),
+        targetEmail: sanitizeText(log.targetEmail, 254),
+        details: sanitizeText(log.details, 500),
+        source: 'server' as const,
+        createdAtMs: typeof log.createdAtMs === 'number' ? log.createdAtMs : 0,
+      }));
+    }
+  }
+
+  private loadFromAdapter(): void {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    this.hydrateFromSnapshot(this.adapter.load());
   }
 
   private persistToDisk(): void {
-    if (!this.filePath) return;
-    try {
-      const dir = path.dirname(this.filePath);
-      fs.mkdirSync(dir, { recursive: true });
-      const payload: PersistedSecurityState = {
-        version: 1,
-        suspendedUsers: Object.fromEntries(this.suspendedUsers.entries()),
-        revokedBeforeSec: Object.fromEntries(this.revokedBeforeSec.entries()),
-        publicConfig: { ...this.publicConfig },
-        auditLogs: this.auditLogs.slice(0, MAX_AUDIT_LOGS),
-      };
-      const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, this.filePath);
-    } catch (err) {
-      console.error(
-        '[NEXUS SecurityControls] Failed to persist state:',
-        err instanceof Error ? err.message : String(err)
-      );
-    }
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    const payload: PersistedSecurityState = {
+      version: 1,
+      suspendedUsers: Object.fromEntries(this.suspendedUsers.entries()),
+      revokedBeforeSec: Object.fromEntries(this.revokedBeforeSec.entries()),
+      publicConfig: { ...this.publicConfig },
+      auditLogs: this.auditLogs.slice(0, MAX_AUDIT_LOGS),
+    };
+    this.adapter.save(payload);
   }
 
   private appendAudit(entry: {
@@ -199,6 +221,7 @@ export class SecurityControlsStore {
 
   public isSuspended(uid: string): boolean {
     if (!uid) return false;
+    this.loadFromAdapter();
     return this.suspendedUsers.has(uid);
   }
 
@@ -207,6 +230,7 @@ export class SecurityControlsStore {
     note: string;
     updatedAtMs: number;
   } {
+    this.loadFromAdapter();
     const entry = this.suspendedUsers.get(uid);
     if (!entry) return { suspended: false, note: '', updatedAtMs: 0 };
     return {
@@ -217,6 +241,7 @@ export class SecurityControlsStore {
   }
 
   public isTokenRevoked(uid: string, iatSec: number | null, authTimeSec: number | null): boolean {
+    this.loadFromAdapter();
     const threshold = this.revokedBeforeSec.get(uid);
     if (!threshold) return false;
     // Checking auth_time forces a real fresh sign-in (token refresh alone keeps the old auth_time).
@@ -240,6 +265,7 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): { suspended: boolean; audit: ServerAuditLogRecord } {
     const nowMs = params.nowMs ?? Date.now();
+    this.loadFromAdapter();
     const targetEmail = sanitizeText(params.targetEmail || '', 254);
     const note = sanitizeText(params.note || '', 500);
 
@@ -281,6 +307,7 @@ export class SecurityControlsStore {
     nowMs?: number;
   }): { revokedBeforeSec: number; audit: ServerAuditLogRecord } {
     const nowMs = params.nowMs ?? Date.now();
+    this.loadFromAdapter();
     const cutoffSec = Math.floor(nowMs / 1000);
     this.revokedBeforeSec.set(params.targetUid, cutoffSec);
     const audit = this.appendAudit({
@@ -304,6 +331,7 @@ export class SecurityControlsStore {
     scope: 'daily' | 'monthly' | 'both';
     nowMs?: number;
   }): ServerAuditLogRecord {
+    this.loadFromAdapter();
     const audit = this.appendAudit({
       actorUid: params.actorUid,
       actorEmail: params.actorEmail,
@@ -317,7 +345,33 @@ export class SecurityControlsStore {
     return audit;
   }
 
+  public recordAgentApprovalEvent(params: {
+    actorUid: string;
+    actorEmail?: string;
+    action: 'AGENT_APPROVAL_GRANTED' | 'AGENT_APPROVAL_CONSUMED' | 'AGENT_APPROVAL_REJECTED';
+    runId?: string | null;
+    stepId?: string | null;
+    tool: string;
+    details: string;
+    nowMs?: number;
+  }): ServerAuditLogRecord {
+    this.loadFromAdapter();
+    const target = [params.runId, params.stepId].filter(Boolean).join(':') || 'agent_step';
+    const audit = this.appendAudit({
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail || '',
+      action: params.action,
+      targetUid: target,
+      targetEmail: sanitizeText(params.tool, 100),
+      details: params.details,
+      nowMs: params.nowMs,
+    });
+    this.persistToDisk();
+    return audit;
+  }
+
   public getPublicConfig(): ServerPublicConfig {
+    this.loadFromAdapter();
     return { ...this.publicConfig };
   }
 
@@ -329,6 +383,7 @@ export class SecurityControlsStore {
     maintenanceMessage: string;
     nowMs?: number;
   }): { config: ServerPublicConfig; audit: ServerAuditLogRecord } {
+    this.loadFromAdapter();
     this.publicConfig = {
       signupsEnabled: params.signupsEnabled !== false,
       maintenanceMode: params.maintenanceMode === true,
@@ -350,6 +405,7 @@ export class SecurityControlsStore {
   }
 
   public getAuditLogs(limitCount = 100): ServerAuditLogRecord[] {
+    this.loadFromAdapter();
     const safeLimit = Math.min(MAX_AUDIT_LOGS, Math.max(1, Math.floor(limitCount)));
     return this.auditLogs.slice(0, safeLimit);
   }
@@ -360,13 +416,16 @@ export class SecurityControlsStore {
     auditLogCount: number;
     signupsEnabled: boolean;
     maintenanceMode: boolean;
+    persistence: PersistenceStatus;
   } {
+    this.loadFromAdapter();
     return {
       suspendedCount: this.suspendedUsers.size,
       revokedUserCount: this.revokedBeforeSec.size,
       auditLogCount: this.auditLogs.length,
       signupsEnabled: this.publicConfig.signupsEnabled,
       maintenanceMode: this.publicConfig.maintenanceMode,
+      persistence: this.getPersistenceStatus(),
     };
   }
 }

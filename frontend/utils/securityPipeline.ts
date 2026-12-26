@@ -310,12 +310,14 @@ export function detectAndRedactSecrets(raw: string): {
     const matches = redactedText.match(pat.regex);
     if (!matches || matches.length === 0) continue;
 
-    // Avoid redacting obvious placeholder examples like MY_GEMINI_API_KEY
-    const realMatches = matches.filter((m) => !/MY_GEMINI_API_KEY|YOUR_API_KEY|example|placeholder|<[^>]+>/i.test(m));
+    // Avoid redacting obvious placeholder examples like MY_GEMINI_API_KEY or <YOUR_API_KEY>
+    const isPlaceholderMatch = (m: string): boolean =>
+      /MY_GEMINI_API_KEY|YOUR_API_KEY|YOUR_SECRET_HERE|YOUR_PASSWORD_HERE|REPLACE_ME|<[^>]+>/i.test(m);
+    const realMatches = matches.filter((m) => !isPlaceholderMatch(m));
     if (realMatches.length === 0) continue;
 
     redactedText = redactedText.replace(pat.regex, (match, ...args) => {
-      if (/MY_GEMINI_API_KEY|YOUR_API_KEY|example|placeholder|<[^>]+>/i.test(match)) {
+      if (isPlaceholderMatch(match)) {
         return match;
       }
       if (pat.replacement.includes('$1') && typeof args[0] === 'string') {

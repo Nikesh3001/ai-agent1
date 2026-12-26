@@ -276,6 +276,8 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking RFC 2544
+    if (a >= 224) return true; // multicast (224-239), reserved (240-255), broadcast
     return false;
   };
 
@@ -298,11 +300,14 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv6 private/link-local/mapped ranges (both dotted and hex-normalized by WHATWG URL)
+  // IPv6 private/link-local/multicast/unspecified/mapped ranges (both dotted and hex-normalized by WHATWG URL)
   if (
-    host.startsWith('fe80:') ||
+    /^fe[89ab][0-9a-f]?:/.test(host) ||
     host.startsWith('fc') ||
-    host.startsWith('fd')
+    host.startsWith('fd') ||
+    host.startsWith('ff') ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '0:0:0:0:0:0:0:0'
   ) {
     return true;
   }

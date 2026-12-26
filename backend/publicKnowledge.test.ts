@@ -6,6 +6,7 @@ import {
   extractExplicitHttpsUrls,
   extractPublicSearchQuery,
   extractReadableTextFromHtml,
+  fetchTextWithGuard,
   formatPublicKnowledgeContext,
   mergeCitations,
   parseArxivAtom,
@@ -421,4 +422,108 @@ test('verifyPublicDnsResolution blocks domains resolving to private, loopback, o
   assert.equal(await verifyPublicDnsResolution('https://unresolvable.example/', toFail), false);
   assert.equal(await verifyPublicDnsResolution('https://example.com/public', toPublic), true);
   assert.equal(await verifyPublicDnsResolution('https://127.0.0.1/admin', toPublic), false);
+  assert.equal(await verifyPublicDnsResolution('https://224.0.0.1/multicast', toPublic), false);
+  assert.equal(await verifyPublicDnsResolution('https://198.18.0.1/bench', toPublic), false);
+  assert.equal(await verifyPublicDnsResolution('https://example.com:8080/internal', toPublic), false);
+  assert.equal(await verifyPublicDnsResolution('http://example.com/plaintext', toPublic), false);
+});
+
+test('fetchTextWithGuard pins outbound connections to verified public IP and revalidates every redirect hop', async () => {
+  const seenCalls: Array<{ hostname: string; pinnedIp: string; family: number }> = [];
+  let lookupCount = 0;
+
+  // DNS rebinding simulation: 1st lookup returns public IP, 2nd returns loopback
+  const rebindLookup = async () => {
+    lookupCount += 1;
+    if (lookupCount === 1) return [{ address: '93.184.216.34', family: 4 }];
+    return [{ address: '127.0.0.1', family: 4 }];
+  };
+
+  // Single hop: must connect strictly to the IP returned by the 1st lookup (no second lookup!)
+  const okRes = await fetchTextWithGuard('https://rebind.example.com/data.json', {
+    allowContentTypes: ['json'],
+    lookupFn: rebindLookup,
+    transportFn: async (opts) => {
+      seenCalls.push({
+        hostname: opts.hostname,
+        pinnedIp: opts.pinnedAddress.address,
+        family: opts.pinnedAddress.family,
+      });
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"ok":true}'),
+      };
+    },
+  });
+  assert.equal(lookupCount, 1);
+  assert.deepEqual(seenCalls, [{ hostname: 'rebind.example.com', pinnedIp: '93.184.216.34', family: 4 }]);
+  assert.equal(okRes?.text, '{"ok":true}');
+
+  // Redirect to same rebinding host MUST re-resolve DNS fresh and block on 127.0.0.1
+  lookupCount = 0;
+  let transportHits = 0;
+  const blockedRebindRedirect = await fetchTextWithGuard('https://rebind.example.com/start', {
+    allowContentTypes: ['json'],
+    lookupFn: rebindLookup,
+    transportFn: async () => {
+      transportHits += 1;
+      return {
+        status: 302,
+        headers: { location: 'https://rebind.example.com/step2' },
+        body: Buffer.alloc(0),
+      };
+    },
+  });
+  assert.equal(blockedRebindRedirect, null);
+  assert.equal(lookupCount, 2);
+  assert.equal(transportHits, 1);
+
+  // Redirect to plaintext HTTP, cloud metadata, or non-443 port must be blocked
+  for (const badLocation of [
+    'http://example.com/insecure',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://localhost/admin',
+    'https://example.com:8443/alt-port',
+  ]) {
+    let calls = 0;
+    const blocked = await fetchTextWithGuard('https://example.com/go', {
+      allowContentTypes: ['json'],
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      transportFn: async () => {
+        calls += 1;
+        return {
+          status: 302,
+          headers: { location: badLocation },
+          body: Buffer.alloc(0),
+        };
+      },
+    });
+    assert.equal(blocked, null, `expected redirect to ${badLocation} to be blocked`);
+    assert.equal(calls, 1, `redirect target ${badLocation} should never be fetched`);
+  }
+
+  // Excessive redirect chain (>2 hops) must fail closed
+  const tooManyRedirects = await fetchTextWithGuard('https://example.com/loop', {
+    allowContentTypes: ['json'],
+    lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    transportFn: async () => ({
+      status: 302,
+      headers: { location: 'https://example.com/next' },
+      body: Buffer.alloc(0),
+    }),
+  });
+  assert.equal(tooManyRedirects, null);
+
+  // Disallowed Content-Type must be rejected
+  const wrongType = await fetchTextWithGuard('https://example.com/file', {
+    allowContentTypes: ['json'],
+    lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    transportFn: async () => ({
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+      body: Buffer.from('<html></html>'),
+    }),
+  });
+  assert.equal(wrongType, null);
 });

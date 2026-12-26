@@ -129,8 +129,11 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
           signal: controller.signal,
           body: JSON.stringify({
             requestId: reqId,
+            runId: workingRun.serverRunId,
+            stepId: step.id,
+            approvalId: step.approvalId,
             goal: workingRun.goal,
-            step: { title: step.title, description: step.description, tool: step.tool },
+            step: { id: step.id, title: step.title, description: step.description, tool: step.tool },
             priorOutputs,
           }),
         });
@@ -151,6 +154,8 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
             ? {
                 ...s,
                 status: 'completed' as const,
+                approvalId: undefined,
+                approvalExpiresAt: undefined,
                 output: data.output || '',
                 attempts: typeof data.attempts === 'number' ? data.attempts : 1,
                 citations: Array.isArray(data.citations) && data.citations.length > 0 ? data.citations : undefined,
@@ -255,16 +260,18 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
       }
 
       const plannedSteps: AgentStep[] = (data.steps || []).map((s: any, idx: number) => ({
-        id: `step-${idx + 1}`,
+        id: typeof s.id === 'string' && s.id ? s.id : `step-${idx + 1}`,
         title: s.title || `Step ${idx + 1}`,
         description: s.description || '',
         tool: s.tool || 'Analysis',
         requiresApproval: Boolean(s.requiresApproval),
+        serverRequiresApproval: Boolean(s.requiresApproval),
         status: 'pending',
       }));
 
       const plannedRun: AgentRun = {
         ...newRun,
+        serverRunId: typeof data.runId === 'string' && data.runId ? data.runId : undefined,
         status: 'running',
         steps: plannedSteps,
         totalTokensUsed: typeof data.tokensUsed === 'number' ? data.tokensUsed : 0,
@@ -283,15 +290,52 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
 
   const handleApproveStep = async (stepIndex: number) => {
     if (!activeRun) return;
+    const step = activeRun.steps[stepIndex];
+    if (!step) return;
+
+    setErrorMsg(null);
     pausedRef.current = false;
     stoppedRef.current = false;
 
-    const updatedSteps = activeRun.steps.map((s, idx) =>
-      idx === stepIndex ? { ...s, requiresApproval: false, status: 'pending' as const } : s
-    );
-    const resumedRun: AgentRun = { ...activeRun, status: 'running', steps: updatedSteps };
-    setActiveRun(resumedRun);
-    await executeFromIndex(resumedRun, stepIndex);
+    try {
+      let approvalId: string | undefined;
+      let approvalExpiresAt: number | undefined;
+      if (activeRun.serverRunId) {
+        const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
+        const res = await fetch('/api/agent/approve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            runId: activeRun.serverRunId,
+            stepId: step.id,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to record server-side approval.');
+        }
+        approvalId = typeof data.approvalId === 'string' ? data.approvalId : undefined;
+        approvalExpiresAt = typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined;
+      }
+
+      const updatedSteps = activeRun.steps.map((s, idx) =>
+        idx === stepIndex
+          ? {
+              ...s,
+              requiresApproval: false,
+              approvalId,
+              approvalExpiresAt,
+              status: 'pending' as const,
+            }
+          : s
+      );
+      const resumedRun: AgentRun = { ...activeRun, status: 'running', steps: updatedSteps };
+      setActiveRun(resumedRun);
+      onSaveRun(resumedRun);
+      await executeFromIndex(resumedRun, stepIndex);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to authorize this step on the server.');
+    }
   };
 
   const handleSkipStep = async (stepIndex: number) => {
@@ -332,9 +376,19 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
     setErrorMsg(null);
     pausedRef.current = false;
     stoppedRef.current = false;
-    const updatedSteps = activeRun.steps.map((s, idx) =>
-      idx === stepIndex ? { ...s, status: 'pending' as const, output: undefined } : s
-    );
+    const updatedSteps = activeRun.steps.map((s, idx) => {
+      if (idx !== stepIndex) return s;
+      // Single-use approvals cannot be silently replayed on retry; require fresh approval if needed.
+      const needsFreshApproval = Boolean(s.serverRequiresApproval);
+      return {
+        ...s,
+        requiresApproval: needsFreshApproval,
+        approvalId: undefined,
+        approvalExpiresAt: undefined,
+        status: 'pending' as const,
+        output: undefined,
+      };
+    });
     const resumedRun: AgentRun = { ...activeRun, status: 'running', steps: updatedSteps };
     setActiveRun(resumedRun);
     onSaveRun(resumedRun);

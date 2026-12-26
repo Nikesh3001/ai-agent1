@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { SecurityControlsStore } from './securityControls.ts';
+import { type PersistedSecurityState, SecurityControlsStore } from './securityControls.ts';
+import { InMemoryStateAdapter } from './stateAdapters.ts';
 
 describe('SecurityControlsStore', () => {
   it('suspends a user, revokes pre-suspension tokens, and records immutable audit logs', () => {
@@ -79,5 +80,46 @@ describe('SecurityControlsStore', () => {
     assert.equal(updated.config.maintenanceMessage.length, 300);
     assert.equal(store.getPublicConfig().signupsEnabled, false);
     assert.equal(store.getAuditLogs()[0].action, 'SETTINGS_UPDATED');
+  });
+
+  it('propagates suspensions, revocations, and agent approval audits across instances sharing an adapter', () => {
+    const sharedAdapter = new InMemoryStateAdapter<PersistedSecurityState>({
+      mode: 'external',
+      crossInstanceSafe: true,
+    });
+    const instA = new SecurityControlsStore({ adapter: sharedAdapter });
+    const instB = new SecurityControlsStore({ adapter: sharedAdapter });
+    const t0Ms = 1_700_001_000_000;
+    const t0Sec = Math.floor(t0Ms / 1000);
+
+    instA.setSuspended({
+      actorUid: 'super-1',
+      actorEmail: 'nikeshreddy3001@gmail.com',
+      targetUid: 'u-shared',
+      targetEmail: 'shared@example.com',
+      suspended: true,
+      note: 'Cross-instance block',
+      nowMs: t0Ms,
+    });
+
+    // Instance B immediately observes suspension and token revocation written by Instance A
+    assert.equal(instB.isSuspended('u-shared'), true);
+    assert.equal(instB.isTokenRevoked('u-shared', t0Sec - 1, t0Sec - 1), true);
+
+    instB.recordAgentApprovalEvent({
+      actorUid: 'u-agent',
+      action: 'AGENT_APPROVAL_GRANTED',
+      runId: 'run_123',
+      stepId: 'step-1',
+      tool: 'Web Search',
+      details: 'Approved search step',
+      nowMs: t0Ms + 1000,
+    });
+
+    const logsOnA = instA.getAuditLogs();
+    assert.equal(logsOnA.length, 2);
+    assert.equal(logsOnA[0].action, 'AGENT_APPROVAL_GRANTED');
+    assert.equal(logsOnA[0].targetUid, 'run_123:step-1');
+    assert.equal(instA.getSummary().persistence.crossInstanceSafe, true);
   });
 });

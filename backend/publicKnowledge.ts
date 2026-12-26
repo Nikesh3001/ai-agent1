@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
+import https from 'node:https';
 import { isIP } from 'node:net';
 import { isPrivateOrLoopbackHost, toSafeHttpUrl } from '../frontend/utils/security.ts';
 import { detectAndRedactSecrets } from '../frontend/utils/securityPipeline.ts';
@@ -730,61 +731,220 @@ export function mergeCitations(
   return Array.from(byKey.values()).slice(0, maxCount);
 }
 
-const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
-const DNS_CACHE_MAX_ENTRIES = 200;
-const dnsSafetyCache = new Map<string, { safe: boolean; expiresAt: number }>();
+export interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
 
-type DnsLookupAllFn = (
+export type DnsLookupAllFn = (
   hostname: string,
   options: { all: true; verbatim: true }
 ) => Promise<Array<{ address: string; family: number }>>;
+
+export interface PinnedHttpsRequestOptions {
+  url: URL;
+  hostname: string;
+  pinnedAddress: ResolvedAddress;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  maxBytes: number;
+  signal: AbortSignal;
+}
+
+export interface PinnedHttpsResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}
+
+export type PinnedHttpsTransportFn = (
+  opts: PinnedHttpsRequestOptions
+) => Promise<PinnedHttpsResponse>;
+
+const MAX_REDIRECT_HOPS = 2;
+
+export function isPublicIpAddress(addr: string): boolean {
+  if (typeof addr !== 'string') return false;
+  const cleaned = addr.replace(/^\[|\]$/g, '').trim();
+  const family = isIP(cleaned);
+  if (family !== 4 && family !== 6) return false;
+  return !isPrivateOrLoopbackHost(cleaned);
+}
+
+/**
+ * Resolves all A and AAAA records fresh and fails closed if ANY record is non-public.
+ * Never serves a stale cached DNS safety boolean for outbound connections.
+ */
+export async function resolvePublicAddresses(
+  urlStr: string,
+  lookupFn: DnsLookupAllFn = dnsLookup
+): Promise<ResolvedAddress[] | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.port && parsed.port !== '443') return null;
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!hostname || isPrivateOrLoopbackHost(hostname)) return null;
+
+  const literalFamily = isIP(hostname);
+  if (literalFamily === 4 || literalFamily === 6) {
+    return [{ address: hostname, family: literalFamily }];
+  }
+
+  try {
+    const records = await lookupFn(hostname, { all: true, verbatim: true });
+    if (!Array.isArray(records) || records.length === 0) return null;
+
+    const validated: ResolvedAddress[] = [];
+    for (const entry of records) {
+      if (!entry || typeof entry.address !== 'string') return null;
+      const addr = entry.address.trim();
+      const family = isIP(addr);
+      if ((family !== 4 && family !== 6) || !isPublicIpAddress(addr)) {
+        return null;
+      }
+      validated.push({ address: addr, family });
+    }
+    return validated.length > 0 ? validated : null;
+  } catch {
+    // Fail closed if DNS resolution fails or cannot be verified
+    return null;
+  }
+}
 
 export async function verifyPublicDnsResolution(
   urlStr: string,
   lookupFn: DnsLookupAllFn = dnsLookup
 ): Promise<boolean> {
-  let hostname: string;
-  try {
-    hostname = new URL(urlStr).hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
-  } catch {
-    return false;
-  }
-  if (!hostname || isPrivateOrLoopbackHost(hostname)) return false;
-  // Raw IP literals were already validated by isPrivateOrLoopbackHost above.
-  if (isIP(hostname) !== 0) return true;
-
-  const isDefaultLookup = lookupFn === dnsLookup;
-  const now = Date.now();
-  if (isDefaultLookup) {
-    const cached = dnsSafetyCache.get(hostname);
-    if (cached && cached.expiresAt > now) {
-      return cached.safe;
-    }
-  }
-
-  let safe = false;
-  try {
-    const records = await lookupFn(hostname, { all: true, verbatim: true });
-    safe =
-      Array.isArray(records) &&
-      records.length > 0 &&
-      records.every((entry) => typeof entry?.address === 'string' && !isPrivateOrLoopbackHost(entry.address));
-  } catch {
-    // Fail closed if DNS resolution fails or cannot be verified
-    safe = false;
-  }
-
-  if (isDefaultLookup) {
-    if (dnsSafetyCache.size >= DNS_CACHE_MAX_ENTRIES) {
-      const oldestKey = dnsSafetyCache.keys().next().value;
-      if (oldestKey) dnsSafetyCache.delete(oldestKey);
-    }
-    dnsSafetyCache.set(hostname, { safe, expiresAt: now + DNS_CACHE_TTL_MS });
-  }
-  return safe;
+  const addrs = await resolvePublicAddresses(urlStr, lookupFn);
+  return addrs !== null && addrs.length > 0;
 }
 
-async function fetchTextWithGuard(
+function defaultPinnedHttpsTransport(opts: PinnedHttpsRequestOptions): Promise<PinnedHttpsResponse> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal.aborted) {
+      reject(new Error('Request aborted'));
+      return;
+    }
+
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      opts.signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname: opts.hostname,
+        port: 443,
+        path: `${opts.url.pathname}${opts.url.search}`,
+        method: 'GET',
+        // Preserve original hostname for TLS SNI + certificate hostname verification
+        servername: opts.hostname,
+        rejectUnauthorized: true,
+        agent: false,
+        headers: {
+          Host: opts.hostname,
+          ...opts.headers,
+        },
+        // Pin socket connection strictly to the already-validated public IP (eliminates DNS-rebinding TOCTOU)
+        lookup: (_host, lookupOpts, callback) => {
+          if (lookupOpts && typeof lookupOpts === 'object' && lookupOpts.all) {
+            callback(null, [{ address: opts.pinnedAddress.address, family: opts.pinnedAddress.family }]);
+          } else {
+            callback(null, opts.pinnedAddress.address, opts.pinnedAddress.family);
+          }
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        // For redirects, destroy body immediately without reading
+        if (status >= 300 && status < 400) {
+          res.resume();
+          res.destroy();
+          finish(() =>
+            resolve({
+              status,
+              headers: res.headers,
+              body: Buffer.alloc(0),
+            })
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        res.on('data', (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          totalBytes += buf.byteLength;
+          if (totalBytes > opts.maxBytes) {
+            const remaining = Math.max(0, opts.maxBytes - (totalBytes - buf.byteLength));
+            if (remaining > 0) chunks.push(buf.subarray(0, remaining));
+            res.destroy();
+            finish(() =>
+              resolve({
+                status,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              })
+            );
+            return;
+          }
+          chunks.push(buf);
+        });
+
+        res.on('end', () => {
+          finish(() =>
+            resolve({
+              status,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            })
+          );
+        });
+
+        res.on('error', (err) => {
+          finish(() => reject(err));
+        });
+      }
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('Request aborted'));
+    };
+    opts.signal.addEventListener('abort', onAbort, { once: true });
+
+    req.setTimeout(opts.timeoutMs, () => {
+      req.destroy(new Error('Request timed out'));
+    });
+
+    req.on('error', (err) => {
+      finish(() => reject(err));
+    });
+
+    req.end();
+  });
+}
+
+function getHeaderSingle(
+  headers: Record<string, string | string[] | undefined>,
+  name: string
+): string {
+  const val = headers[name.toLowerCase()] ?? headers[name];
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val) && typeof val[0] === 'string') return val[0];
+  return '';
+}
+
+export async function fetchTextWithGuard(
   url: string,
   opts: {
     extraHeaders?: Record<string, string>;
@@ -792,36 +952,59 @@ async function fetchTextWithGuard(
     maxBytes?: number;
     accept?: string;
     allowContentTypes: string[];
+    lookupFn?: DnsLookupAllFn;
+    transportFn?: PinnedHttpsTransportFn;
   }
 ): Promise<{ text: string; finalUrl: string } | null> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = opts.maxBytes ?? MAX_RESPONSE_BYTES;
+  const lookupFn = opts.lookupFn ?? dnsLookup;
+  const transportFn = opts.transportFn ?? defaultPinnedHttpsTransport;
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let currentUrl = url;
-    let res: Response | null = null;
+    let res: PinnedHttpsResponse | null = null;
 
-    for (let hop = 0; hop <= 2; hop++) {
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
       const safeUrl = toSafeHttpUrl(currentUrl, { blockPrivateHosts: true });
       if (!safeUrl || !safeUrl.startsWith('https://')) return null;
-      const dnsSafe = await verifyPublicDnsResolution(safeUrl);
-      if (!dnsSafe) return null;
 
-      res = await fetch(safeUrl, {
-        method: 'GET',
-        redirect: 'manual',
+      let parsed: URL;
+      try {
+        parsed = new URL(safeUrl);
+      } catch {
+        return null;
+      }
+      if (parsed.protocol !== 'https:' || (parsed.port && parsed.port !== '443')) {
+        return null;
+      }
+      const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+      if (!hostname || isPrivateOrLoopbackHost(hostname)) return null;
+
+      // Fresh DNS validation per hop; fail closed if any A/AAAA record is non-public
+      const resolvedAddresses = await resolvePublicAddresses(safeUrl, lookupFn);
+      if (!resolvedAddresses || resolvedAddresses.length === 0) return null;
+
+      // Connect strictly to the verified pinned public IP (no second DNS lookup at connect time)
+      res = await transportFn({
+        url: parsed,
+        hostname,
+        pinnedAddress: resolvedAddresses[0],
         headers: {
           Accept: opts.accept || 'application/json',
           'User-Agent': USER_AGENT,
           ...(opts.extraHeaders || {}),
         },
+        timeoutMs,
+        maxBytes,
         signal: controller.signal,
       });
 
       if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location');
-        if (!location || hop === 2) return null;
+        const location = getHeaderSingle(res.headers, 'location');
+        if (!location || hop === MAX_REDIRECT_HOPS) return null;
         try {
           currentUrl = new URL(location, safeUrl).toString();
         } catch {
@@ -829,35 +1012,19 @@ async function fetchTextWithGuard(
         }
         continue;
       }
+
       currentUrl = safeUrl;
       break;
     }
 
-    if (!res || !res.ok) return null;
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res || res.status < 200 || res.status >= 300) return null;
+    const contentType = getHeaderSingle(res.headers, 'content-type').toLowerCase();
     if (contentType && !opts.allowContentTypes.some((ct) => contentType.includes(ct))) {
       return null;
     }
 
-    const reader = res.body?.getReader();
-    if (!reader) return null;
-
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-    }
-
     return {
-      text: Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8'),
+      text: res.body.toString('utf8'),
       finalUrl: currentUrl,
     };
   } catch {

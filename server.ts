@@ -34,6 +34,8 @@ import {
   withTimeout,
 } from './backend/security.ts';
 import { securityControls } from './backend/securityControls.ts';
+import { agentApprovalStore } from './backend/agentApprovalStore.ts';
+import { StreamingSecretRedactor } from './backend/streamingRedactor.ts';
 import {
   mergeCitations,
   searchPublicKnowledge,
@@ -1240,6 +1242,7 @@ export function createApiApp(): express.Express {
       },
       tokens: tokenSummary,
       securityControls: securityControls.getSummary(),
+      agentApprovals: agentApprovalStore.getPersistenceStatus(),
       securityPipeline: 'active',
     });
   });
@@ -2176,41 +2179,30 @@ export function createApiApp(): express.Express {
 
     let fullStreamedText = '';
     let outputFindings: ReturnType<typeof validateAndSanitizeOutput>['findings'] = [];
-    // Rolling holdback buffer prevents secrets/canaries split across chunks from flashing before redaction;
-    // tighter in Voice Mode so the first spoken clause starts immediately while full-response audit still runs at end.
-    const STREAM_HOLDBACK_CHARS = isVoiceTurn ? 24 : 96;
-    let streamHoldback = '';
+    // Stateful streaming secret redactor holds back incomplete secrets (PEM keys, API keys, JWTs,
+    // DB URIs, Bearer tokens, canaries, unsafe markdown links) across arbitrary chunk boundaries
+    // so zero partial secret bytes reach the client in normal or Voice Mode streams.
+    const streamRedactor = new StreamingSecretRedactor({ extraLeakPhrases: SERVER_LEAK_PHRASES });
     let streamHoldbackIdx = -1;
 
+    const emitRedactedResult = (
+      result: { emit: string; redacted: boolean; findings: ReturnType<typeof validateAndSanitizeOutput>['findings'] },
+      textBuffers: Map<number, string>
+    ) => {
+      if (result.redacted && result.findings.length > 0) {
+        outputFindings.push(...result.findings);
+      }
+      if (!result.emit) return;
+      fullStreamedText += result.emit;
+      sendEvent('delta', { text: result.emit });
+      if (streamHoldbackIdx >= 0) {
+        textBuffers.set(streamHoldbackIdx, (textBuffers.get(streamHoldbackIdx) || '') + result.emit);
+      }
+    };
+
     const flushHoldback = (forceAll: boolean, textBuffers: Map<number, string>) => {
-      if (!streamHoldback) return;
-      if (forceAll) {
-        const sanitized = sanitizeServerOutput(streamHoldback);
-        if (sanitized.redacted) outputFindings.push(...sanitized.findings);
-        fullStreamedText += sanitized.safeText;
-        sendEvent('delta', { text: sanitized.safeText });
-        if (streamHoldbackIdx >= 0) {
-          textBuffers.set(streamHoldbackIdx, (textBuffers.get(streamHoldbackIdx) || '') + sanitized.safeText);
-        }
-        streamHoldback = '';
-        return;
-      }
-      if (streamHoldback.length <= STREAM_HOLDBACK_CHARS) return;
-      const sanitizedWindow = sanitizeServerOutput(streamHoldback);
-      if (sanitizedWindow.redacted) {
-        outputFindings.push(...sanitizedWindow.findings);
-        streamHoldback = sanitizedWindow.safeText;
-      }
-      const cutoff = Math.max(0, streamHoldback.length - STREAM_HOLDBACK_CHARS);
-      const emitPart = streamHoldback.slice(0, cutoff);
-      streamHoldback = streamHoldback.slice(cutoff);
-      if (emitPart) {
-        fullStreamedText += emitPart;
-        sendEvent('delta', { text: emitPart });
-        if (streamHoldbackIdx >= 0) {
-          textBuffers.set(streamHoldbackIdx, (textBuffers.get(streamHoldbackIdx) || '') + emitPart);
-        }
-      }
+      if (!forceAll) return;
+      emitRedactedResult(streamRedactor.flush(), textBuffers);
     };
 
     const streamRoundUsages: ProviderUsageMetadata[] = [];
@@ -2336,8 +2328,7 @@ export function createApiApp(): express.Express {
 
             if (event.delta.type === 'text' && event.delta.text) {
               streamHoldbackIdx = idx;
-              streamHoldback += event.delta.text;
-              flushHoldback(false, textBuffers);
+              emitRedactedResult(streamRedactor.push(event.delta.text), textBuffers);
             } else if (event.delta.type === 'thought_summary' || event.delta.type === 'thought') {
               const thoughtText =
                 typeof event.delta.text === 'string'
@@ -2492,8 +2483,7 @@ export function createApiApp(): express.Express {
             signal: nvAbort.signal,
             onDelta: (delta) => {
               if (clientClosed || res.writableEnded) return;
-              streamHoldback += delta;
-              flushHoldback(false, nvBuffers);
+              emitRedactedResult(streamRedactor.push(delta), nvBuffers);
             },
           });
           flushHoldback(true, nvBuffers);
@@ -2738,8 +2728,15 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      res.json({
+      const registeredRun = await agentApprovalStore.registerPlanRun({
+        uid: actorId,
+        goal: goal.trim(),
         steps,
+      });
+
+      res.json({
+        runId: registeredRun.runId,
+        steps: registeredRun.steps,
         tokensUsed: settled.transaction.totalTokens,
         elapsedMs: Date.now() - startedAt,
         securityReport: secEval.report,
@@ -2779,8 +2776,14 @@ export function createApiApp(): express.Express {
             status: 'completed',
           });
           if (steps.length > 0) {
-            res.json({
+            const registeredRun = await agentApprovalStore.registerPlanRun({
+              uid: actorId,
+              goal: goal.trim(),
               steps,
+            });
+            res.json({
+              runId: registeredRun.runId,
+              steps: registeredRun.steps,
               tokensUsed: settled.transaction.totalTokens,
               elapsedMs: Date.now() - startedAt,
               securityReport: secEval.report,
@@ -2806,6 +2809,63 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/agent/approve', heavyLimiter, tinyJson, async (req, res) => {
+    const auth = getRequestAuth(req);
+    const actorId = resolveTokenActorId(req);
+    const { runId, stepId } = (req.body || {}) as { runId?: unknown; stepId?: unknown };
+
+    const safeRunId = typeof runId === 'string' ? runId.trim() : '';
+    const safeStepId = typeof stepId === 'string' ? stepId.trim() : '';
+    if (!safeRunId || safeRunId.length > 128 || !safeStepId || safeStepId.length > 64) {
+      res.status(400).json({ error: 'Valid runId and stepId are required.', code: 'INVALID_APPROVAL_REQUEST' });
+      return;
+    }
+
+    const approved = await agentApprovalStore.approveStep({
+      uid: actorId,
+      runId: safeRunId,
+      stepId: safeStepId,
+    });
+
+    if (!approved.ok) {
+      securityControls.recordAgentApprovalEvent({
+        actorUid: actorId,
+        actorEmail: auth.email || '',
+        action: 'AGENT_APPROVAL_REJECTED',
+        runId: safeRunId,
+        stepId: safeStepId,
+        tool: 'unknown',
+        details: `${approved.code}: ${approved.message}`,
+      });
+      const status =
+        approved.code === 'APPROVAL_FORBIDDEN'
+          ? 403
+          : approved.code === 'APPROVAL_RUN_NOT_FOUND' || approved.code === 'APPROVAL_STEP_NOT_FOUND'
+          ? 404
+          : 400;
+      res.status(status).json({ error: approved.message, code: approved.code });
+      return;
+    }
+
+    securityControls.recordAgentApprovalEvent({
+      actorUid: actorId,
+      actorEmail: auth.email || '',
+      action: 'AGENT_APPROVAL_GRANTED',
+      runId: approved.runId,
+      stepId: approved.stepId,
+      tool: approved.tool,
+      details: `Issued single-use approval token expiring at ${new Date(approved.expiresAtMs).toISOString()} (paramsHash=${approved.paramsHash.slice(0, 16)}...)`,
+    });
+
+    res.json({
+      ok: true,
+      runId: approved.runId,
+      stepId: approved.stepId,
+      approvalId: approved.approvalId,
+      expiresAtMs: approved.expiresAtMs,
+    });
+  });
+
   app.post('/api/agent/step', heavyLimiter, aiConcurrencyGuard, mediumJson, async (req, res) => {
     const startedAt = Date.now();
     const ai = getGeminiClient();
@@ -2818,10 +2878,14 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const { goal, step, priorOutputs = [] } = (req.body || {}) as {
+    // Explicitly ignore any client-supplied `approved` or `requiresApproval` booleans.
+    const { goal, step, priorOutputs = [], runId, stepId, approvalId } = (req.body || {}) as {
       goal?: unknown;
-      step?: { title?: unknown; description?: unknown; tool?: unknown };
+      step?: { title?: unknown; description?: unknown; tool?: unknown; id?: unknown };
       priorOutputs?: Array<{ title?: unknown; output?: unknown }>;
+      runId?: unknown;
+      stepId?: unknown;
+      approvalId?: unknown;
     };
 
     if (
@@ -2893,10 +2957,51 @@ export function createApiApp(): express.Express {
         : '';
 
     const actorId = resolveTokenActorId(req);
+    const authCtx = getRequestAuth(req);
     const requestId = resolveRequestId(req, req.body as Record<string, unknown>);
     const conversationId = resolveConversationId(req.body as Record<string, unknown>);
     const stepModel = budget.stepModel;
     const preReserveStepText = `${secEval.sanitizedPrompt}\n${priorContext}`;
+
+    // Server-authoritative approval gate: validate & atomically consume single-use approval token
+    // BEFORE reserving tokens or invoking external search / LLM execution.
+    const approvalCheck = await agentApprovalStore.authorizeAndConsumeStep({
+      uid: actorId,
+      runId: typeof runId === 'string' ? runId : null,
+      stepId: typeof stepId === 'string' ? stepId : typeof step.id === 'string' ? step.id : null,
+      approvalId: typeof approvalId === 'string' ? approvalId : null,
+      goal,
+      title: safeStepTitle,
+      description: stepDesc,
+      tool: allowedTool,
+    });
+    if (!approvalCheck.ok) {
+      securityControls.recordAgentApprovalEvent({
+        actorUid: actorId,
+        actorEmail: authCtx.email || '',
+        action: 'AGENT_APPROVAL_REJECTED',
+        runId: approvalCheck.runId,
+        stepId: approvalCheck.stepId,
+        tool: allowedTool,
+        details: `${approvalCheck.code}: ${approvalCheck.message}`,
+      });
+      res.status(403).json({
+        error: approvalCheck.message,
+        code: approvalCheck.code,
+      });
+      return;
+    }
+    if (approvalCheck.approvalConsumed) {
+      securityControls.recordAgentApprovalEvent({
+        actorUid: actorId,
+        actorEmail: authCtx.email || '',
+        action: 'AGENT_APPROVAL_CONSUMED',
+        runId: approvalCheck.runId,
+        stepId: approvalCheck.stepId,
+        tool: allowedTool,
+        details: `Consumed single-use approval token (paramsHash=${approvalCheck.paramsHash.slice(0, 16)}...)`,
+      });
+    }
 
     // Reserve tokens BEFORE outbound public-record fetches
     const reservation = await tokenManager.reserve({

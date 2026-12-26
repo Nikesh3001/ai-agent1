@@ -9,8 +9,10 @@ import {
   computeResetWindows,
   extractGeminiInteractionUsage,
   loadTokenConfigFromEnv,
+  type PersistedLedger,
   TokenManager,
 } from './tokenManager.ts';
+import { buildPersistenceStatus, InMemoryStateAdapter } from './stateAdapters.ts';
 
 describe('TokenManager & Provider Usage Accounting', () => {
   it('loads configurable limits from env vars with safe defaults', () => {
@@ -461,5 +463,71 @@ describe('TokenManager & Provider Usage Accounting', () => {
 
     const expired = await tm.getUsageSnapshot('uid-stale', t0 + 6 * 60_000);
     assert.equal(expired.reservedTokens, 0);
+  });
+
+  it('persists active reservations across restarts and enforces limits across instances sharing an adapter', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-res-persist-'));
+    const ledgerPath = path.join(tmpDir, 'token-ledger.json');
+    try {
+      const tm1 = new TokenManager({
+        ledgerFilePath: ledgerPath,
+        config: { monthlyAllowance: 1_000, dailyLimit: 1_000, warningThresholdPct: 80 },
+      });
+      const r1 = await tm1.reserve({
+        userId: 'uid-res-disk',
+        requestId: 'req-res-1',
+        endpoint: 'chat',
+        model: 'gemini-4-hydrogen',
+        estimatedTokens: 700,
+      });
+      assert.equal(r1.ok, true);
+
+      // New instance sees persisted reservation and blocks overspend
+      const tm2 = new TokenManager({
+        ledgerFilePath: ledgerPath,
+        config: { monthlyAllowance: 1_000, dailyLimit: 1_000, warningThresholdPct: 80 },
+      });
+      const r2 = await tm2.reserve({
+        userId: 'uid-res-disk',
+        requestId: 'req-res-2',
+        endpoint: 'chat',
+        model: 'gemini-4-hydrogen',
+        estimatedTokens: 400,
+      });
+      assert.equal(r2.ok, false);
+      if (!r2.ok) assert.equal(r2.code, 'TOKEN_LIMIT_EXCEEDED');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Two concurrent instances sharing an external transactional adapter
+    const sharedAdapter = new InMemoryStateAdapter<PersistedLedger>({
+      mode: 'external',
+      crossInstanceSafe: true,
+    });
+    const instA = new TokenManager({
+      adapter: sharedAdapter,
+      config: { monthlyAllowance: 1_000, dailyLimit: 1_000, warningThresholdPct: 80 },
+    });
+    const instB = new TokenManager({
+      adapter: sharedAdapter,
+      config: { monthlyAllowance: 1_000, dailyLimit: 1_000, warningThresholdPct: 80 },
+    });
+
+    const results = await Promise.all([
+      instA.reserve({ userId: 'u-multi', requestId: 'm-1', endpoint: 'chat', model: 'g', estimatedTokens: 450 }),
+      instB.reserve({ userId: 'u-multi', requestId: 'm-2', endpoint: 'chat', model: 'g', estimatedTokens: 450 }),
+      instA.reserve({ userId: 'u-multi', requestId: 'm-3', endpoint: 'chat', model: 'g', estimatedTokens: 450 }),
+      instB.reserve({ userId: 'u-multi', requestId: 'm-4', endpoint: 'chat', model: 'g', estimatedTokens: 450 }),
+    ]);
+
+    assert.equal(results.filter((r) => r.ok).length, 2);
+    assert.equal(results.filter((r) => !r.ok).length, 2);
+    assert.equal(instA.getPersistenceStatus().crossInstanceSafe, true);
+
+    const ephStatus = buildPersistenceStatus('ephemeral_tmp', 'TokenManager');
+    assert.equal(ephStatus.durable, false);
+    assert.equal(ephStatus.crossInstanceSafe, false);
+    assert.ok(ephStatus.warning && ephStatus.warning.includes('NOT durable'));
   });
 });

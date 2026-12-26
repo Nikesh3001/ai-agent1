@@ -1,7 +1,13 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import {
+  type AtomicStateAdapter,
+  buildPersistenceStatus,
+  InMemoryStateAdapter,
+  JsonFileStateAdapter,
+  type PersistenceStatus,
+  resolveDefaultStatePath,
+  warnIfEphemeralServerless,
+} from './stateAdapters.ts';
 
 export type UsageSource = 'provider' | 'estimated';
 export type UsageStatus = 'completed' | 'failed' | 'interrupted';
@@ -192,9 +198,10 @@ export interface SettlementResult {
   snapshot: TokenUsageSnapshot;
 }
 
-interface PersistedLedger {
+export interface PersistedLedger {
   version: 1;
   accounts: Record<string, UserTokenAccount>;
+  reservations?: Record<string, ActiveReservation>;
   finalizedRequestIds: Record<string, TokenUsageTransaction>;
 }
 
@@ -503,41 +510,64 @@ function formatLimitMessage(scope: LimitScope, nextResetAt: string): string {
 
 /**
  * Authoritative, server-side per-user token ledger with:
- * - Per-user async mutex preventing concurrent overspending / race conditions
+ * - Per-user async mutex & atomic adapter transactions preventing concurrent overspending
  * - Request-ID idempotency preventing duplicate deductions
- * - Atomic reserve -> settle / release flow
- * - Atomic disk persistence (temp file + rename) with optional in-memory mode for tests
+ * - Atomic reserve -> settle / release flow with persisted active reservations
+ * - Pluggable AtomicStateAdapter (shared durable DB adapter ready; honest status in serverless /tmp)
  */
 export class TokenManager {
   private readonly config: TokenConfig;
-  private readonly ledgerFilePath: string | null;
+  private readonly adapter: AtomicStateAdapter<PersistedLedger>;
+  private readonly persistenceStatus: PersistenceStatus;
   private readonly accounts = new Map<string, UserTokenAccount>();
   private readonly reservations = new Map<string, ActiveReservation>();
   private readonly finalizedByRequest = new Map<string, TokenUsageTransaction>();
   private readonly userLocks = new Map<string, Promise<void>>();
 
-  constructor(options?: { config?: Partial<TokenConfig>; ledgerFilePath?: string | null }) {
+  constructor(options?: {
+    config?: Partial<TokenConfig>;
+    ledgerFilePath?: string | null;
+    adapter?: AtomicStateAdapter<PersistedLedger>;
+  }) {
     this.config = {
       ...loadTokenConfigFromEnv(),
       ...(options?.config || {}),
     };
-    const isServerlessRuntime = Boolean(
-      process.env.NETLIFY ||
-        process.env.AWS_LAMBDA_FUNCTION_NAME ||
-        process.env.LAMBDA_TASK_ROOT
+
+    if (options?.adapter) {
+      this.adapter = options.adapter;
+    } else if (options?.ledgerFilePath === null) {
+      this.adapter = new InMemoryStateAdapter<PersistedLedger>();
+    } else if (typeof options?.ledgerFilePath === 'string') {
+      this.adapter = new JsonFileStateAdapter<PersistedLedger>({
+        filePath: options.ledgerFilePath,
+        isEphemeralTmp: false,
+        storeName: 'TokenManager',
+      });
+    } else {
+      const def = resolveDefaultStatePath('token-ledger.json', 'nexus-token-ledger.json');
+      this.adapter = new JsonFileStateAdapter<PersistedLedger>({
+        filePath: def.filePath,
+        isEphemeralTmp: def.isEphemeralTmp,
+        storeName: 'TokenManager',
+      });
+    }
+
+    this.persistenceStatus = buildPersistenceStatus(
+      this.adapter.mode,
+      'TokenManager',
+      this.adapter.crossInstanceSafe
     );
-    const defaultLedgerPath = isServerlessRuntime
-      ? path.join(os.tmpdir(), 'nexus-token-ledger.json')
-      : path.resolve(process.cwd(), '.data', 'token-ledger.json');
-
-    this.ledgerFilePath =
-      options?.ledgerFilePath === undefined ? defaultLedgerPath : options.ledgerFilePath;
-
-    this.loadFromDisk();
+    warnIfEphemeralServerless(this.persistenceStatus, 'TokenManager');
+    this.hydrateFromAdapter();
   }
 
   public getConfig(): TokenConfig {
     return { ...this.config };
+  }
+
+  public getPersistenceStatus(): PersistenceStatus {
+    return { ...this.persistenceStatus };
   }
 
   private withUserLock<T>(userId: string, fn: () => T | Promise<T>): Promise<T> {
@@ -606,68 +636,99 @@ export class TokenManager {
     return JSON.stringify([sanitizeUserId(userId), sanitizeRequestId(requestId)]);
   }
 
-  private loadFromDisk(): void {
-    if (!this.ledgerFilePath) return;
-    try {
-      if (!fs.existsSync(this.ledgerFilePath)) return;
-      const raw = fs.readFileSync(this.ledgerFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedLedger>;
-      if (parsed.accounts && typeof parsed.accounts === 'object') {
-        for (const [uid, acc] of Object.entries(parsed.accounts)) {
-          if (!acc || typeof acc !== 'object') continue;
-          this.accounts.set(uid, {
-            ...createFreshAccount(uid, Date.now()),
-            ...acc,
-            userId: uid,
-            recentTransactions: Array.isArray(acc.recentTransactions)
-              ? acc.recentTransactions.slice(0, this.config.maxTransactionsPerUser)
-              : [],
-          });
+  private hydrateFromSnapshot(parsed: Partial<PersistedLedger> | null): void {
+    this.accounts.clear();
+    this.reservations.clear();
+    this.finalizedByRequest.clear();
+    if (!parsed) return;
+    if (parsed.accounts && typeof parsed.accounts === 'object') {
+      for (const [uid, acc] of Object.entries(parsed.accounts)) {
+        if (!acc || typeof acc !== 'object') continue;
+        this.accounts.set(uid, {
+          ...createFreshAccount(uid, Date.now()),
+          ...acc,
+          userId: uid,
+          recentTransactions: Array.isArray(acc.recentTransactions)
+            ? acc.recentTransactions.slice(0, this.config.maxTransactionsPerUser)
+            : [],
+        });
+      }
+    }
+    if (parsed.reservations && typeof parsed.reservations === 'object') {
+      for (const [key, res] of Object.entries(parsed.reservations)) {
+        if (res && typeof res === 'object' && typeof res.userId === 'string' && typeof res.amount === 'number') {
+          this.reservations.set(key, res);
         }
       }
-      if (parsed.finalizedRequestIds && typeof parsed.finalizedRequestIds === 'object') {
-        for (const [key, tx] of Object.entries(parsed.finalizedRequestIds)) {
-          if (tx && typeof tx === 'object') {
-            this.finalizedByRequest.set(key, tx);
-          }
+    }
+    if (parsed.finalizedRequestIds && typeof parsed.finalizedRequestIds === 'object') {
+      for (const [key, tx] of Object.entries(parsed.finalizedRequestIds)) {
+        if (tx && typeof tx === 'object') {
+          this.finalizedByRequest.set(key, tx);
         }
       }
-    } catch (err) {
-      console.error('[NEXUS TokenManager] Failed to load ledger from disk:', err instanceof Error ? err.message : String(err));
     }
   }
 
-  private persistToDisk(): void {
-    if (!this.ledgerFilePath) return;
-    try {
-      const dir = path.dirname(this.ledgerFilePath);
-      fs.mkdirSync(dir, { recursive: true });
-      const payload: PersistedLedger = {
-        version: 1,
-        accounts: Object.fromEntries(this.accounts.entries()),
-        finalizedRequestIds: Object.fromEntries(this.finalizedByRequest.entries()),
-      };
-      const tmpPath = `${this.ledgerFilePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, this.ledgerFilePath);
-    } catch (err) {
-      console.error('[NEXUS TokenManager] Failed to persist ledger:', err instanceof Error ? err.message : String(err));
+  private hydrateFromAdapter(): void {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    this.hydrateFromSnapshot(this.adapter.load());
+  }
+
+  private buildSnapshot(): PersistedLedger {
+    return {
+      version: 1,
+      accounts: Object.fromEntries(this.accounts.entries()),
+      reservations: Object.fromEntries(this.reservations.entries()),
+      finalizedRequestIds: Object.fromEntries(this.finalizedByRequest.entries()),
+    };
+  }
+
+  private syncAndRun<R>(fn: () => { dirty: boolean; result: R }): Promise<R> {
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) {
+      return Promise.resolve(fn().result);
     }
+    return this.adapter.transact<R>((current) => {
+      if (current) {
+        this.hydrateFromSnapshot(current);
+      }
+      const outcome = fn();
+      if (outcome.dirty) {
+        return { next: this.buildSnapshot(), result: outcome.result };
+      }
+      return { result: outcome.result };
+    });
+  }
+
+  private persistToDisk(): void {
+    // Kept as explicit no-op helper for callers using syncAndRun transactions
+    if (this.adapter.mode === 'memory' && !this.adapter.crossInstanceSafe) return;
+    this.adapter.save(this.buildSnapshot());
   }
 
   public async getUsageSnapshot(userId: string, nowMs = Date.now()): Promise<TokenUsageSnapshot> {
     const safeUid = sanitizeUserId(userId);
-    return this.withUserLock(safeUid, () => {
-      const prevDayKey = this.accounts.get(safeUid)?.dayKey;
-      const prevMonthKey = this.accounts.get(safeUid)?.monthKey;
-      const { account, windows, created } = this.ensureAccountLocked(safeUid, nowMs);
-      if (created || prevDayKey !== windows.dayKey || prevMonthKey !== windows.monthKey) {
-        account.updatedAt = new Date(nowMs).toISOString();
-        this.persistToDisk();
-      }
-      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
-      return buildUsageSnapshot(account, this.config, reserved, nowMs);
-    });
+    return this.withUserLock(safeUid, () =>
+      this.syncAndRun(() => {
+        const prevDayKey = this.accounts.get(safeUid)?.dayKey;
+        const prevMonthKey = this.accounts.get(safeUid)?.monthKey;
+        const prevResCount = this.reservations.size;
+        const { account, windows, created } = this.ensureAccountLocked(safeUid, nowMs);
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+        const dirty =
+          created ||
+          prevDayKey !== windows.dayKey ||
+          prevMonthKey !== windows.monthKey ||
+          prevResCount !== this.reservations.size;
+        if (created || prevDayKey !== windows.dayKey || prevMonthKey !== windows.monthKey) {
+          account.updatedAt = new Date(nowMs).toISOString();
+        }
+        return {
+          dirty,
+          result: buildUsageSnapshot(account, this.config, reserved, nowMs),
+        };
+      })
+    );
   }
 
   public async reserve(params: ReserveParams): Promise<ReserveResult> {
@@ -676,84 +737,100 @@ export class TokenManager {
     const nowMs = params.nowMs ?? Date.now();
     const key = this.reqKey(safeUid, safeReqId);
 
-    return this.withUserLock(safeUid, () => {
-      const { account, windows, created } = this.ensureAccountLocked(safeUid, nowMs);
+    return this.withUserLock(safeUid, () =>
+      this.syncAndRun<ReserveResult>(() => {
+        const { account, windows, created } = this.ensureAccountLocked(safeUid, nowMs);
 
-      const existingReservation = this.reservations.get(key);
-      if (existingReservation) {
-        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
-        return {
-          ok: false,
+        const existingReservation = this.reservations.get(key);
+        if (existingReservation) {
+          const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+          return {
+            dirty: created,
+            result: {
+              ok: false,
+              requestId: safeReqId,
+              code: 'DUPLICATE_REQUEST',
+              message: 'This request is already being processed. Please wait for it to finish.',
+              snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+            },
+          };
+        }
+
+        if (this.finalizedByRequest.has(key)) {
+          const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+          return {
+            dirty: created,
+            result: {
+              ok: false,
+              requestId: safeReqId,
+              code: 'DUPLICATE_REQUEST',
+              message: 'Duplicate request ID rejected. Use a unique request ID for each request.',
+              snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+            },
+          };
+        }
+
+        const requestedReserve = Math.max(1, Math.floor(params.estimatedTokens));
+        const currentlyReserved = this.getReservedTotal(safeUid, windows, nowMs);
+        const remainingMonthly = Math.max(0, this.config.monthlyAllowance - account.usedMonthly - currentlyReserved);
+        const remainingDaily = Math.max(0, this.config.dailyLimit - account.usedDaily - currentlyReserved);
+
+        if (created) {
+          account.updatedAt = new Date(nowMs).toISOString();
+        }
+
+        if (remainingMonthly < requestedReserve) {
+          return {
+            dirty: created,
+            result: {
+              ok: false,
+              requestId: safeReqId,
+              code: 'TOKEN_LIMIT_EXCEEDED',
+              limitScope: 'monthly',
+              message: formatLimitMessage('monthly', windows.nextMonthlyResetAt),
+              snapshot: buildUsageSnapshot(account, this.config, currentlyReserved, nowMs),
+            },
+          };
+        }
+
+        if (remainingDaily < requestedReserve) {
+          return {
+            dirty: created,
+            result: {
+              ok: false,
+              requestId: safeReqId,
+              code: 'TOKEN_LIMIT_EXCEEDED',
+              limitScope: 'daily',
+              message: formatLimitMessage('daily', windows.nextDailyResetAt),
+              snapshot: buildUsageSnapshot(account, this.config, currentlyReserved, nowMs),
+            },
+          };
+        }
+
+        this.reservations.set(key, {
           requestId: safeReqId,
-          code: 'DUPLICATE_REQUEST',
-          message: 'This request is already being processed. Please wait for it to finish.',
-          snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
-        };
-      }
+          userId: safeUid,
+          conversationId: sanitizeConversationId(params.conversationId),
+          endpoint: params.endpoint,
+          model: params.model,
+          amount: requestedReserve,
+          createdAt: new Date(nowMs).toISOString(),
+          dayKey: windows.dayKey,
+          monthKey: windows.monthKey,
+        });
 
-      if (this.finalizedByRequest.has(key)) {
-        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+        const nextReserved = currentlyReserved + requestedReserve;
         return {
-          ok: false,
-          requestId: safeReqId,
-          code: 'DUPLICATE_REQUEST',
-          message: 'Duplicate request ID rejected. Use a unique request ID for each request.',
-          snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+          dirty: true,
+          result: {
+            ok: true,
+            requestId: safeReqId,
+            reservedAmount: requestedReserve,
+            snapshot: buildUsageSnapshot(account, this.config, nextReserved, nowMs),
+          },
         };
-      }
-
-      const requestedReserve = Math.max(1, Math.floor(params.estimatedTokens));
-      const currentlyReserved = this.getReservedTotal(safeUid, windows, nowMs);
-      const remainingMonthly = Math.max(0, this.config.monthlyAllowance - account.usedMonthly - currentlyReserved);
-      const remainingDaily = Math.max(0, this.config.dailyLimit - account.usedDaily - currentlyReserved);
-
-      if (created) {
-        account.updatedAt = new Date(nowMs).toISOString();
-        this.persistToDisk();
-      }
-
-      if (remainingMonthly < requestedReserve) {
-        return {
-          ok: false,
-          requestId: safeReqId,
-          code: 'TOKEN_LIMIT_EXCEEDED',
-          limitScope: 'monthly',
-          message: formatLimitMessage('monthly', windows.nextMonthlyResetAt),
-          snapshot: buildUsageSnapshot(account, this.config, currentlyReserved, nowMs),
-        };
-      }
-
-      if (remainingDaily < requestedReserve) {
-        return {
-          ok: false,
-          requestId: safeReqId,
-          code: 'TOKEN_LIMIT_EXCEEDED',
-          limitScope: 'daily',
-          message: formatLimitMessage('daily', windows.nextDailyResetAt),
-          snapshot: buildUsageSnapshot(account, this.config, currentlyReserved, nowMs),
-        };
-      }
-
-      this.reservations.set(key, {
-        requestId: safeReqId,
-        userId: safeUid,
-        conversationId: sanitizeConversationId(params.conversationId),
-        endpoint: params.endpoint,
-        model: params.model,
-        amount: requestedReserve,
-        createdAt: new Date(nowMs).toISOString(),
-        dayKey: windows.dayKey,
-        monthKey: windows.monthKey,
-      });
-
-      const nextReserved = currentlyReserved + requestedReserve;
-      return {
-        ok: true,
-        requestId: safeReqId,
-        reservedAmount: requestedReserve,
-        snapshot: buildUsageSnapshot(account, this.config, nextReserved, nowMs),
-      };
-    });
+      })
+    );
   }
 
   public async settle(params: SettleParams): Promise<SettlementResult> {
@@ -762,71 +839,77 @@ export class TokenManager {
     const nowMs = params.nowMs ?? Date.now();
     const key = this.reqKey(safeUid, safeReqId);
 
-    return this.withUserLock(safeUid, () => {
-      const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
+    return this.withUserLock(safeUid, () =>
+      this.syncAndRun<SettlementResult>(() => {
+        const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
 
-      const priorTx = this.finalizedByRequest.get(key);
-      if (priorTx) {
+        const priorTx = this.finalizedByRequest.get(key);
+        if (priorTx) {
+          const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+          return {
+            dirty: false,
+            result: {
+              duplicate: true,
+              transaction: priorTx,
+              snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+            },
+          };
+        }
+
+        const reservation = this.reservations.get(key);
+        this.reservations.delete(key);
+
+        const inputTokens = toNonNegInt(params.usage.inputTokens);
+        const outputTokens = toNonNegInt(params.usage.outputTokens);
+        const thoughtTokens = toNonNegInt(params.usage.thoughtTokens);
+        const toolUseTokens = toNonNegInt(params.usage.toolUseTokens);
+        const cachedTokens = toNonNegInt(params.usage.cachedTokens);
+        const computedSum = inputTokens + outputTokens + thoughtTokens + toolUseTokens;
+        const totalTokens = Math.max(toNonNegInt(params.usage.totalTokens), computedSum);
+
+        account.usedDaily += totalTokens;
+        account.usedMonthly += totalTokens;
+        account.totalInputTokens += inputTokens;
+        account.totalOutputTokens += outputTokens;
+        account.totalThoughtTokens += thoughtTokens;
+        account.totalToolUseTokens += toolUseTokens;
+        account.totalCachedTokens += cachedTokens;
+        account.totalTokensAllTime += totalTokens;
+        account.dailyRequestCount += 1;
+        account.monthlyRequestCount += 1;
+        account.updatedAt = new Date(nowMs).toISOString();
+
+        const tx: TokenUsageTransaction = {
+          id: `tx_${crypto.randomBytes(8).toString('hex')}`,
+          requestId: safeReqId,
+          userId: safeUid,
+          conversationId: sanitizeConversationId(params.conversationId ?? reservation?.conversationId),
+          endpoint: params.endpoint,
+          provider: params.usage.provider || 'google-gemini',
+          model: params.usage.model || reservation?.model || 'unknown',
+          source: params.usage.source,
+          status: params.status || 'completed',
+          inputTokens,
+          outputTokens,
+          thoughtTokens,
+          toolUseTokens,
+          cachedTokens,
+          totalTokens,
+          timestamp: new Date(nowMs).toISOString(),
+        };
+
+        this.pushTransaction(account, tx);
         const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
-          duplicate: true,
-          transaction: priorTx,
-          snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+          dirty: true,
+          result: {
+            duplicate: false,
+            transaction: tx,
+            snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+          },
         };
-      }
-
-      const reservation = this.reservations.get(key);
-      this.reservations.delete(key);
-
-      const inputTokens = toNonNegInt(params.usage.inputTokens);
-      const outputTokens = toNonNegInt(params.usage.outputTokens);
-      const thoughtTokens = toNonNegInt(params.usage.thoughtTokens);
-      const toolUseTokens = toNonNegInt(params.usage.toolUseTokens);
-      const cachedTokens = toNonNegInt(params.usage.cachedTokens);
-      const computedSum = inputTokens + outputTokens + thoughtTokens + toolUseTokens;
-      const totalTokens = Math.max(toNonNegInt(params.usage.totalTokens), computedSum);
-
-      account.usedDaily += totalTokens;
-      account.usedMonthly += totalTokens;
-      account.totalInputTokens += inputTokens;
-      account.totalOutputTokens += outputTokens;
-      account.totalThoughtTokens += thoughtTokens;
-      account.totalToolUseTokens += toolUseTokens;
-      account.totalCachedTokens += cachedTokens;
-      account.totalTokensAllTime += totalTokens;
-      account.dailyRequestCount += 1;
-      account.monthlyRequestCount += 1;
-      account.updatedAt = new Date(nowMs).toISOString();
-
-      const tx: TokenUsageTransaction = {
-        id: `tx_${crypto.randomBytes(8).toString('hex')}`,
-        requestId: safeReqId,
-        userId: safeUid,
-        conversationId: sanitizeConversationId(params.conversationId ?? reservation?.conversationId),
-        endpoint: params.endpoint,
-        provider: params.usage.provider || 'google-gemini',
-        model: params.usage.model || reservation?.model || 'unknown',
-        source: params.usage.source,
-        status: params.status || 'completed',
-        inputTokens,
-        outputTokens,
-        thoughtTokens,
-        toolUseTokens,
-        cachedTokens,
-        totalTokens,
-        timestamp: new Date(nowMs).toISOString(),
-      };
-
-      this.pushTransaction(account, tx);
-      this.persistToDisk();
-
-      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
-      return {
-        duplicate: false,
-        transaction: tx,
-        snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
-      };
-    });
+      })
+    );
   }
 
   public async release(params: ReleaseParams): Promise<SettlementResult> {
@@ -835,53 +918,59 @@ export class TokenManager {
     const nowMs = params.nowMs ?? Date.now();
     const key = this.reqKey(safeUid, safeReqId);
 
-    return this.withUserLock(safeUid, () => {
-      const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
+    return this.withUserLock(safeUid, () =>
+      this.syncAndRun<SettlementResult>(() => {
+        const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
 
-      const priorTx = this.finalizedByRequest.get(key);
-      if (priorTx) {
+        const priorTx = this.finalizedByRequest.get(key);
+        if (priorTx) {
+          const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+          return {
+            dirty: false,
+            result: {
+              duplicate: true,
+              transaction: priorTx,
+              snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+            },
+          };
+        }
+
+        const reservation = this.reservations.get(key);
+        this.reservations.delete(key);
+        account.updatedAt = new Date(nowMs).toISOString();
+
+        const tx: TokenUsageTransaction = {
+          id: `tx_${crypto.randomBytes(8).toString('hex')}`,
+          requestId: safeReqId,
+          userId: safeUid,
+          conversationId: sanitizeConversationId(params.conversationId ?? reservation?.conversationId),
+          endpoint: params.endpoint,
+          provider: params.provider || 'google-gemini',
+          model: params.model || reservation?.model || 'unknown',
+          source: 'provider',
+          status: 'failed',
+          inputTokens: 0,
+          outputTokens: 0,
+          thoughtTokens: 0,
+          toolUseTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          timestamp: new Date(nowMs).toISOString(),
+          ...(params.errorReason ? { errorReason: params.errorReason.slice(0, 180) } : {}),
+        };
+
+        this.pushTransaction(account, tx);
         const reserved = this.getReservedTotal(safeUid, windows, nowMs);
         return {
-          duplicate: true,
-          transaction: priorTx,
-          snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+          dirty: true,
+          result: {
+            duplicate: false,
+            transaction: tx,
+            snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
+          },
         };
-      }
-
-      const reservation = this.reservations.get(key);
-      this.reservations.delete(key);
-      account.updatedAt = new Date(nowMs).toISOString();
-
-      const tx: TokenUsageTransaction = {
-        id: `tx_${crypto.randomBytes(8).toString('hex')}`,
-        requestId: safeReqId,
-        userId: safeUid,
-        conversationId: sanitizeConversationId(params.conversationId ?? reservation?.conversationId),
-        endpoint: params.endpoint,
-        provider: params.provider || 'google-gemini',
-        model: params.model || reservation?.model || 'unknown',
-        source: 'provider',
-        status: 'failed',
-        inputTokens: 0,
-        outputTokens: 0,
-        thoughtTokens: 0,
-        toolUseTokens: 0,
-        cachedTokens: 0,
-        totalTokens: 0,
-        timestamp: new Date(nowMs).toISOString(),
-        ...(params.errorReason ? { errorReason: params.errorReason.slice(0, 180) } : {}),
-      };
-
-      this.pushTransaction(account, tx);
-      this.persistToDisk();
-
-      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
-      return {
-        duplicate: false,
-        transaction: tx,
-        snapshot: buildUsageSnapshot(account, this.config, reserved, nowMs),
-      };
-    });
+      })
+    );
   }
 
   public getAdminSummary(nowMs = Date.now()): {
@@ -891,7 +980,9 @@ export class TokenManager {
     totalMonthlyTokensUsed: number;
     totalAllTimeTokens: number;
     config: TokenConfig;
+    persistence: PersistenceStatus;
   } {
+    this.hydrateFromAdapter();
     const windows = computeResetWindows(nowMs);
     let totalDailyTokensUsed = 0;
     let totalMonthlyTokensUsed = 0;
@@ -908,6 +999,7 @@ export class TokenManager {
       totalMonthlyTokensUsed,
       totalAllTimeTokens,
       config: { ...this.config },
+      persistence: this.getPersistenceStatus(),
     };
   }
 
@@ -917,23 +1009,27 @@ export class TokenManager {
     nowMs = Date.now()
   ): Promise<TokenUsageSnapshot> {
     const safeUid = sanitizeUserId(userId);
-    return this.withUserLock(safeUid, () => {
-      const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
-      if (scope === 'daily' || scope === 'both') {
-        account.usedDaily = 0;
-        account.dailyRequestCount = 0;
-        account.dayKey = windows.dayKey;
-      }
-      if (scope === 'monthly' || scope === 'both') {
-        account.usedMonthly = 0;
-        account.monthlyRequestCount = 0;
-        account.monthKey = windows.monthKey;
-      }
-      account.updatedAt = new Date(nowMs).toISOString();
-      this.persistToDisk();
-      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
-      return buildUsageSnapshot(account, this.config, reserved, nowMs);
-    });
+    return this.withUserLock(safeUid, () =>
+      this.syncAndRun(() => {
+        const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
+        if (scope === 'daily' || scope === 'both') {
+          account.usedDaily = 0;
+          account.dailyRequestCount = 0;
+          account.dayKey = windows.dayKey;
+        }
+        if (scope === 'monthly' || scope === 'both') {
+          account.usedMonthly = 0;
+          account.monthlyRequestCount = 0;
+          account.monthKey = windows.monthKey;
+        }
+        account.updatedAt = new Date(nowMs).toISOString();
+        const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+        return {
+          dirty: true,
+          result: buildUsageSnapshot(account, this.config, reserved, nowMs),
+        };
+      })
+    );
   }
 }
 
