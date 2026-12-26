@@ -1,5 +1,5 @@
 import type { ProviderUsageMetadata } from './tokenManager';
-import { wrapUntrustedData } from '../src/utils/securityPipeline.ts';
+import { wrapUntrustedData } from '../frontend/utils/securityPipeline.ts';
 import { resolveNvidiaApiKey } from './envKeys.ts';
 
 export interface FallbackSourceAttachment {

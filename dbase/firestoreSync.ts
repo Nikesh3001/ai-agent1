@@ -6,13 +6,37 @@ import {
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  AdminActionType,
+  AdminControlRow,
+  AdminPermissions,
+  AdminPlatformSettingsInput,
+  AdminRoleProfile,
+  DelegatedAdminRoleId,
+  EMPTY_ADMIN_PERMISSIONS,
+  FULL_ADMIN_PERMISSIONS,
+  canDeleteTargetUser,
+  canRevokeAdminRole,
+  canSuspendTargetUser,
+  canUpdateAdminRole,
+  formatRoleLabel,
+  isSuperAdminEmail,
+  isValidEmailAddress,
+  isValidFirestoreId,
+  normalizeDelegatedRoleId,
+  normalizePermissions,
+  sanitizeAdminNote,
+  sanitizePlatformSettings,
+  summarizePermissions,
+} from './adminPolicy';
 import {
   ChatMessage,
   Conversation,
@@ -20,7 +44,7 @@ import {
   MemoryCategory,
   MemoryItem,
   ProjectItem,
-} from '../types';
+} from '../frontend/types';
 
 export function sanitizeDocId(raw: string, fallbackPrefix = 'id'): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
@@ -290,8 +314,8 @@ async function writeDirectoryEntryInternal(user: User, uid: string): Promise<voi
 }
 
 export async function loadAdminUserDirectory(user: User): Promise<UserDirectoryItem[]> {
-  if (!isCurrentUserAdmin(user)) {
-    throw new Error('Admin privileges required.');
+  if (!user || !user.emailVerified) {
+    throw new Error('Verified admin privileges required.');
   }
   const path = 'user_directory';
   try {
@@ -318,6 +342,552 @@ export async function loadAdminUserDirectory(user: User): Promise<UserDirectoryI
         };
       })
       .sort((a, b) => b.lastLoginAtMs - a.lastLoginAtMs);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export interface AdminRoleEntry {
+  uid: string;
+  email: string;
+  role: DelegatedAdminRoleId | 'legacy';
+  permissions: AdminPermissions;
+  isLegacyRole?: boolean;
+  grantedBy: string;
+  grantedAtMs: number;
+  updatedBy: string;
+  updatedAtMs: number;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  actorUid: string;
+  actorEmail: string;
+  action: AdminActionType | string;
+  targetUid: string;
+  targetEmail: string;
+  details: string;
+  createdAtMs: number;
+}
+
+export interface AdminPlatformSettingsDoc extends AdminPlatformSettingsInput {
+  updatedBy: string;
+  updatedAtMs: number;
+}
+
+export const NON_ADMIN_PROFILE: AdminRoleProfile = {
+  isSuperAdmin: false,
+  isAdmin: false,
+  role: null,
+  permissions: { ...EMPTY_ADMIN_PERMISSIONS },
+};
+
+export function isSuperAdminUser(user: User | null): boolean {
+  if (!user || !user.emailVerified) return false;
+  return isSuperAdminEmail(user.email);
+}
+
+function parseAdminRoleDoc(id: string, data: Record<string, unknown>): AdminRoleEntry {
+  const hasExplicitPerms = Boolean(data.permissions && typeof data.permissions === 'object');
+  const role: DelegatedAdminRoleId | 'legacy' = hasExplicitPerms
+    ? normalizeDelegatedRoleId(data.role)
+    : 'legacy';
+  const permissions = hasExplicitPerms
+    ? normalizePermissions(data.permissions as Partial<AdminPermissions>)
+    : { ...EMPTY_ADMIN_PERMISSIONS };
+  const grantedBy = String(data.grantedBy || '');
+  const grantedAtMs = toTimestampMs(data.grantedAt);
+  return {
+    uid: String(data.uid || id),
+    email: String(data.email || ''),
+    role,
+    permissions,
+    isLegacyRole: !hasExplicitPerms,
+    grantedBy,
+    grantedAtMs,
+    updatedBy: String(data.updatedBy || grantedBy),
+    updatedAtMs: toTimestampMs(data.updatedAt) || grantedAtMs,
+  };
+}
+
+/**
+ * Loads the current verified user's effective admin role and granular permissions.
+ * Super Admin always gets full privileges; delegated admins fail closed when suspended
+ * or when a legacy role record lacks explicit permission flags.
+ */
+export async function loadCurrentAdminProfile(user: User | null): Promise<AdminRoleProfile> {
+  if (!user || !user.uid || !user.emailVerified) {
+    return NON_ADMIN_PROFILE;
+  }
+  if (isSuperAdminUser(user)) {
+    return {
+      isSuperAdmin: true,
+      isAdmin: true,
+      role: 'super_admin',
+      permissions: { ...FULL_ADMIN_PERMISSIONS },
+    };
+  }
+  const uid = sanitizeDocId(user.uid, 'user');
+  try {
+    const [roleSnap, controlSnap] = await Promise.all([
+      getDoc(doc(db, 'admin_roles', uid)),
+      getDoc(doc(db, 'admin_user_controls', uid)).catch(() => null),
+    ]);
+    if (!roleSnap.exists()) {
+      return NON_ADMIN_PROFILE;
+    }
+    if (controlSnap?.exists() && controlSnap.data().suspended === true) {
+      return NON_ADMIN_PROFILE;
+    }
+    const parsed = parseAdminRoleDoc(roleSnap.id, roleSnap.data() as Record<string, unknown>);
+    return {
+      isSuperAdmin: false,
+      isAdmin: true,
+      role: parsed.role === 'legacy' ? 'custom' : parsed.role,
+      permissions: parsed.permissions,
+      isLegacyRole: parsed.isLegacyRole,
+    };
+  } catch {
+    return NON_ADMIN_PROFILE;
+  }
+}
+
+/**
+ * Checks if a verified signed-in user has delegated admin privileges in `/admin_roles/{uid}`.
+ */
+export async function checkDelegatedAdminRole(user: User | null): Promise<boolean> {
+  const profile = await loadCurrentAdminProfile(user);
+  return profile.isAdmin;
+}
+
+async function resolveVerifiedActorEmail(user: User): Promise<string> {
+  try {
+    const tokenRes = await user.getIdTokenResult();
+    if (typeof tokenRes.claims.email === 'string' && tokenRes.claims.email.trim()) {
+      return tokenRes.claims.email.trim();
+    }
+  } catch {
+    // Fallback to user object email
+  }
+  return (user.email?.trim() || '').slice(0, 254);
+}
+
+function makeAuditLogId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 10)}`;
+  return `log_${Date.now()}_${rand}`.slice(0, 128);
+}
+
+export async function writeAdminAuditLog(
+  adminUser: User,
+  entry: {
+    action: AdminActionType;
+    targetUid?: string;
+    targetEmail?: string;
+    details: string;
+  }
+): Promise<void> {
+  if (!adminUser || !adminUser.uid || !adminUser.emailVerified) return;
+  const logId = makeAuditLogId();
+  const path = `admin_audit_logs/${logId}`;
+  const actorEmail = await resolveVerifiedActorEmail(adminUser);
+  if (!actorEmail) return;
+  try {
+    await setDoc(doc(db, 'admin_audit_logs', logId), {
+      actorUid: sanitizeDocId(adminUser.uid, 'admin'),
+      actorEmail: actorEmail.slice(0, 254),
+      action: entry.action,
+      targetUid: String(entry.targetUid || '').slice(0, 128),
+      targetEmail: String(entry.targetEmail || '').slice(0, 254),
+      details: sanitizeAdminNote(entry.details, 500),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    // Do not mask primary admin op result if audit log write fails transiently, but report cleanly.
+    console.error('[NEXUS Admin Audit] Could not record audit log:', path, error);
+  }
+}
+
+export async function loadAdminUserControls(adminUser: User): Promise<Record<string, AdminControlRow>> {
+  if (!adminUser || !adminUser.emailVerified) {
+    throw new Error('Verified admin privileges required.');
+  }
+  const path = 'admin_user_controls';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    const map: Record<string, AdminControlRow> = {};
+    for (const d of snap.docs) {
+      const data = d.data();
+      const uid = String(data.uid || d.id);
+      map[uid] = {
+        uid,
+        targetEmail: String(data.targetEmail || ''),
+        suspended: data.suspended === true,
+        note: String(data.note || ''),
+        updatedBy: String(data.updatedBy || ''),
+        updatedAtMs: toTimestampMs(data.updatedAt),
+      };
+    }
+    return map;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function checkOwnSuspensionStatus(
+  user: User | null
+): Promise<{ suspended: boolean; note: string }> {
+  if (!user || !user.uid || !user.emailVerified || isSuperAdminUser(user)) {
+    return { suspended: false, note: '' };
+  }
+  const uid = sanitizeDocId(user.uid, 'user');
+  try {
+    const snap = await getDoc(doc(db, 'admin_user_controls', uid));
+    if (!snap.exists()) return { suspended: false, note: '' };
+    const data = snap.data();
+    return {
+      suspended: data.suspended === true,
+      note: typeof data.note === 'string' ? data.note : '',
+    };
+  } catch {
+    return { suspended: false, note: '' };
+  }
+}
+
+export async function setAdminUserSuspended(
+  adminUser: User,
+  target: { uid: string; email: string },
+  suspended: boolean,
+  note: string
+): Promise<AdminControlRow> {
+  const guard = canSuspendTargetUser({
+    actorUid: adminUser.uid,
+    actorEmail: adminUser.email,
+    targetUid: target.uid,
+    targetEmail: target.email,
+  });
+  if (suspended && !guard.allowed) {
+    throw new Error(guard.reason || 'Action not allowed.');
+  }
+  if (!isValidFirestoreId(target.uid)) {
+    throw new Error('Invalid user ID.');
+  }
+
+  const path = `admin_user_controls/${target.uid}`;
+  const actorEmail = await resolveVerifiedActorEmail(adminUser);
+  const safeNote = sanitizeAdminNote(note, 500);
+  const safeTargetEmail = (target.email || '').trim().slice(0, 254);
+
+  try {
+    await setDoc(doc(db, 'admin_user_controls', target.uid), {
+      uid: target.uid,
+      targetEmail: safeTargetEmail,
+      suspended: suspended === true,
+      note: safeNote,
+      updatedBy: actorEmail.slice(0, 254),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminAuditLog(adminUser, {
+      action: suspended ? 'USER_SUSPENDED' : 'USER_RESTORED',
+      targetUid: target.uid,
+      targetEmail: safeTargetEmail,
+      details: safeNote || (suspended ? 'Account suspended by admin' : 'Account restored by admin'),
+    });
+    return {
+      uid: target.uid,
+      targetEmail: safeTargetEmail,
+      suspended: suspended === true,
+      note: safeNote,
+      updatedBy: actorEmail,
+      updatedAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteAdminUserDirectoryEntry(
+  adminUser: User,
+  target: { uid: string; email: string },
+  skipAuditLog = false
+): Promise<void> {
+  const guard = canDeleteTargetUser({
+    actorUid: adminUser.uid,
+    actorEmail: adminUser.email,
+    targetUid: target.uid,
+    targetEmail: target.email,
+  });
+  if (!guard.allowed) {
+    throw new Error(guard.reason || 'Cannot delete this account record.');
+  }
+
+  const path = `user_directory/${target.uid}`;
+  try {
+    await deleteDoc(doc(db, 'user_directory', target.uid));
+    // Also remove any associated admin control note if present
+    await deleteDoc(doc(db, 'admin_user_controls', target.uid)).catch(() => undefined);
+    if (!skipAuditLog) {
+      await writeAdminAuditLog(adminUser, {
+        action: 'USER_DELETED',
+        targetUid: target.uid,
+        targetEmail: target.email,
+        details: 'Removed directory and control record from Firestore.',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function loadAdminPlatformSettings(): Promise<AdminPlatformSettingsDoc> {
+  const defaults: AdminPlatformSettingsDoc = {
+    signupsEnabled: true,
+    maintenanceMode: false,
+    maintenanceMessage:
+      'NEXUS AI is undergoing brief scheduled maintenance. Some actions may be temporarily paused.',
+    defaultDailyTokens: 25_000,
+    defaultMonthlyTokens: 100_000,
+    updatedBy: '',
+    updatedAtMs: 0,
+  };
+  try {
+    const snap = await getDoc(doc(db, 'admin_settings', 'platform'));
+    if (!snap.exists()) return defaults;
+    const data = snap.data();
+    const cleaned = sanitizePlatformSettings({
+      signupsEnabled: data.signupsEnabled !== false,
+      maintenanceMode: data.maintenanceMode === true,
+      maintenanceMessage:
+        typeof data.maintenanceMessage === 'string'
+          ? data.maintenanceMessage
+          : defaults.maintenanceMessage,
+      defaultDailyTokens: Number(data.defaultDailyTokens ?? defaults.defaultDailyTokens),
+      defaultMonthlyTokens: Number(data.defaultMonthlyTokens ?? defaults.defaultMonthlyTokens),
+    });
+    return {
+      ...cleaned,
+      updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+      updatedAtMs: toTimestampMs(data.updatedAt),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export async function saveAdminPlatformSettings(
+  adminUser: User,
+  input: AdminPlatformSettingsInput
+): Promise<AdminPlatformSettingsDoc> {
+  const path = 'admin_settings/platform';
+  const cleaned = sanitizePlatformSettings(input);
+  const actorEmail = await resolveVerifiedActorEmail(adminUser);
+  try {
+    await setDoc(doc(db, 'admin_settings', 'platform'), {
+      ...cleaned,
+      updatedBy: actorEmail.slice(0, 254),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminAuditLog(adminUser, {
+      action: 'SETTINGS_UPDATED',
+      targetUid: 'platform',
+      targetEmail: '',
+      details: `signups=${cleaned.signupsEnabled}, maintenance=${cleaned.maintenanceMode}, dailyRef=${cleaned.defaultDailyTokens}, monthlyRef=${cleaned.defaultMonthlyTokens}`,
+    });
+    return {
+      ...cleaned,
+      updatedBy: actorEmail,
+      updatedAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadAdminRoles(adminUser: User): Promise<AdminRoleEntry[]> {
+  if (!adminUser || !adminUser.emailVerified) {
+    throw new Error('Verified admin privileges required.');
+  }
+  const path = 'admin_roles';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(50)));
+    return snap.docs
+      .map((d) => parseAdminRoleDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function grantAdminRole(
+  superAdminUser: User,
+  targetUidRaw: string,
+  targetEmailRaw: string,
+  roleRaw: DelegatedAdminRoleId,
+  permissionsRaw: Partial<AdminPermissions>
+): Promise<AdminRoleEntry> {
+  if (!isSuperAdminUser(superAdminUser)) {
+    throw new Error('Only the primary Super Admin can grant admin privileges.');
+  }
+  const targetUid = targetUidRaw.trim();
+  const targetEmail = targetEmailRaw.trim().toLowerCase();
+  const role = normalizeDelegatedRoleId(roleRaw);
+  const permissions = normalizePermissions(permissionsRaw);
+
+  if (!isValidFirestoreId(targetUid)) {
+    throw new Error('Target UID must contain only letters, numbers, underscores, or hyphens.');
+  }
+  if (!isValidEmailAddress(targetEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  if (targetUid === superAdminUser.uid || isSuperAdminEmail(targetEmail)) {
+    throw new Error('The primary Super Admin already holds full privileges.');
+  }
+  const guard = canUpdateAdminRole({
+    actorUid: superAdminUser.uid,
+    actorEmail: superAdminUser.email,
+    targetUid,
+    targetEmail,
+    permissions,
+  });
+  if (!guard.allowed) {
+    throw new Error(guard.reason || 'Select at least one permission to grant.');
+  }
+
+  const path = `admin_roles/${targetUid}`;
+  const actorEmail = await resolveVerifiedActorEmail(superAdminUser);
+  const nowMs = Date.now();
+  try {
+    await setDoc(doc(db, 'admin_roles', targetUid), {
+      uid: targetUid,
+      email: targetEmail.slice(0, 254),
+      role,
+      permissions,
+      grantedBy: actorEmail.slice(0, 254),
+      grantedAt: serverTimestamp(),
+      updatedBy: actorEmail.slice(0, 254),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminAuditLog(superAdminUser, {
+      action: 'ADMIN_GRANTED',
+      targetUid,
+      targetEmail,
+      details: `Role=${formatRoleLabel(role)}; permissions=[${summarizePermissions(permissions)}]`,
+    });
+    return {
+      uid: targetUid,
+      email: targetEmail,
+      role,
+      permissions,
+      isLegacyRole: false,
+      grantedBy: actorEmail,
+      grantedAtMs: nowMs,
+      updatedBy: actorEmail,
+      updatedAtMs: nowMs,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateAdminRolePermissions(
+  superAdminUser: User,
+  existingRole: AdminRoleEntry,
+  nextRoleRaw: DelegatedAdminRoleId,
+  nextPermissionsRaw: Partial<AdminPermissions>
+): Promise<AdminRoleEntry> {
+  const nextRole = normalizeDelegatedRoleId(nextRoleRaw);
+  const nextPermissions = normalizePermissions(nextPermissionsRaw);
+  const guard = canUpdateAdminRole({
+    actorUid: superAdminUser.uid,
+    actorEmail: superAdminUser.email,
+    targetUid: existingRole.uid,
+    targetEmail: existingRole.email,
+    permissions: nextPermissions,
+  });
+  if (!guard.allowed) {
+    throw new Error(guard.reason || 'Unable to update admin role permissions.');
+  }
+
+  const path = `admin_roles/${existingRole.uid}`;
+  const actorEmail = await resolveVerifiedActorEmail(superAdminUser);
+  const nowMs = Date.now();
+  try {
+    await updateDoc(doc(db, 'admin_roles', existingRole.uid), {
+      role: nextRole,
+      permissions: nextPermissions,
+      updatedBy: actorEmail.slice(0, 254),
+      updatedAt: serverTimestamp(),
+    });
+    await writeAdminAuditLog(superAdminUser, {
+      action: 'ADMIN_ROLE_UPDATED',
+      targetUid: existingRole.uid,
+      targetEmail: existingRole.email,
+      details: `Role=${formatRoleLabel(nextRole)}; permissions=[${summarizePermissions(nextPermissions)}]`,
+    });
+    return {
+      ...existingRole,
+      role: nextRole,
+      permissions: nextPermissions,
+      isLegacyRole: false,
+      updatedBy: actorEmail,
+      updatedAtMs: nowMs,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function revokeAdminRole(
+  superAdminUser: User,
+  targetUid: string,
+  targetEmail: string
+): Promise<void> {
+  const guard = canRevokeAdminRole({
+    actorEmail: superAdminUser.email,
+    targetUid,
+    targetEmail,
+  });
+  if (!guard.allowed) {
+    throw new Error(guard.reason || 'Unable to revoke admin role.');
+  }
+  const path = `admin_roles/${targetUid}`;
+  try {
+    await deleteDoc(doc(db, 'admin_roles', targetUid));
+    await writeAdminAuditLog(superAdminUser, {
+      action: 'ADMIN_REVOKED',
+      targetUid,
+      targetEmail,
+      details: 'Revoked delegated Admin Console privileges.',
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function loadAdminAuditLogs(adminUser: User): Promise<AdminAuditLogEntry[]> {
+  if (!adminUser || !adminUser.emailVerified) {
+    throw new Error('Verified admin privileges required.');
+  }
+  const path = 'admin_audit_logs';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(50))
+    );
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        actorUid: String(data.actorUid || ''),
+        actorEmail: String(data.actorEmail || ''),
+        action: String(data.action || ''),
+        targetUid: String(data.targetUid || ''),
+        targetEmail: String(data.targetEmail || ''),
+        details: String(data.details || ''),
+        createdAtMs: toTimestampMs(data.createdAt),
+      };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

@@ -145,6 +145,93 @@
         "timestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "requestId", "model", "source", "status", "inputTokens", "outputTokens", "totalTokens", "timestamp"]
+    },
+    "AdminRoleRecord": {
+      "title": "AdminRoleRecord",
+      "description": "Granular delegated admin role and explicit per-permission flags managed exclusively by the primary super admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "role": {
+          "type": "string",
+          "enum": ["moderator", "support", "operations", "auditor", "custom"]
+        },
+        "permissions": {
+          "type": "object",
+          "properties": {
+            "viewUsers": { "type": "boolean" },
+            "suspendUsers": { "type": "boolean" },
+            "deleteUsers": { "type": "boolean" },
+            "manageSettings": { "type": "boolean" },
+            "viewAudit": { "type": "boolean" }
+          },
+          "required": ["viewUsers", "suspendUsers", "deleteUsers", "manageSettings", "viewAudit"]
+        },
+        "grantedBy": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "permissions", "grantedBy", "grantedAt", "updatedBy", "updatedAt"]
+    },
+    "AdminUserControlRecord": {
+      "title": "AdminUserControlRecord",
+      "description": "Admin-managed account status and internal note, strictly separated from user-writable directory documents so users cannot un-suspend themselves.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetEmail": { "type": "string", "maxLength": 254 },
+        "suspended": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 500 },
+        "updatedBy": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "targetEmail", "suspended", "note", "updatedBy", "updatedAt"]
+    },
+    "AdminPlatformSettingsRecord": {
+      "title": "AdminPlatformSettingsRecord",
+      "description": "Non-PII operational flags controlling maintenance banner, sign-up availability, and token reference allowances.",
+      "type": "object",
+      "properties": {
+        "signupsEnabled": { "type": "boolean" },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 300 },
+        "defaultDailyTokens": { "type": "integer" },
+        "defaultMonthlyTokens": { "type": "integer" },
+        "updatedBy": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["signupsEnabled", "maintenanceMode", "maintenanceMessage", "defaultDailyTokens", "defaultMonthlyTokens", "updatedBy", "updatedAt"]
+    },
+    "AdminAuditLogRecord": {
+      "title": "AdminAuditLogRecord",
+      "description": "Immutable chronological log of administrative actions for accountability and auditing.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "action": {
+          "type": "string",
+          "enum": [
+            "USER_DELETED",
+            "BULK_UNVERIFIED_DELETED",
+            "USER_SUSPENDED",
+            "USER_RESTORED",
+            "SESSION_REVOKED",
+            "TOKENS_RESET",
+            "ADMIN_GRANTED",
+            "ADMIN_ROLE_UPDATED",
+            "ADMIN_REVOKED",
+            "SETTINGS_UPDATED"
+          ]
+        },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "targetEmail": { "type": "string", "maxLength": 254 },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "action", "targetUid", "targetEmail", "details", "createdAt"]
     }
   },
   "firestore": {
@@ -183,6 +270,22 @@
     "/user_directory/{userId}": {
       "schema": { "$ref": "#/entities/UserDirectoryEntry" },
       "description": "Write-own, admin-read-only directory of registered user accounts (no passwords or secrets)."
+    },
+    "/admin_roles/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRoleRecord" },
+      "description": "Delegated administrator role grants controlled solely by the primary super admin."
+    },
+    "/admin_user_controls/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUserControlRecord" },
+      "description": "Admin-managed suspension state and internal notes; owner can only read their own record."
+    },
+    "/admin_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminPlatformSettingsRecord" },
+      "description": "Non-PII global platform operational flags readable by signed-in users and writable by admins."
+    },
+    "/admin_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLogRecord" },
+      "description": "Immutable audit log of all administrative operations."
     }
   }
 }

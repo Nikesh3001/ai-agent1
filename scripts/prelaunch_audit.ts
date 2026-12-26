@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
-import { evaluateMathExpression } from '../src/utils/mathEvaluator.ts';
-import { sanitizeFilename, sanitizeSvgMarkup, sanitizeSvgToDataUrl, toSafeHttpUrl } from '../src/utils/security.ts';
-import { detectDuplicateMemory, retrieveRelevantMemories } from '../src/utils/memoryEngine.ts';
+import { evaluateMathExpression } from '../frontend/utils/mathEvaluator.ts';
+import { sanitizeFilename, sanitizeSvgMarkup, sanitizeSvgToDataUrl, toSafeHttpUrl } from '../frontend/utils/security.ts';
+import { detectDuplicateMemory, retrieveRelevantMemories } from '../frontend/utils/memoryEngine.ts';
 
 interface CheckResult {
   category: string;

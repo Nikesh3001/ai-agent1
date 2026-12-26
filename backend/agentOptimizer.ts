@@ -1,7 +1,7 @@
 import {
   toolAllowsExternalSearch,
   type AllowedAgentTool,
-} from '../src/utils/securityPipeline.ts';
+} from '../frontend/utils/securityPipeline.ts';
 
 export interface LocalCommandHints {
   windows: string;

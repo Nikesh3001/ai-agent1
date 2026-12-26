@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { evaluateMathExpression } from './src/utils/mathEvaluator.ts';
+import { evaluateMathExpression } from './frontend/utils/mathEvaluator.ts';
 import {
   isAllowedAudioMime,
   isAllowedBinaryMime,
@@ -14,7 +14,7 @@ import {
   normalizeMimeType,
   toSafeHttpUrl,
   verifyBinaryMagicBytes,
-} from './src/utils/security.ts';
+} from './frontend/utils/security.ts';
 import {
   detectAndRedactSecrets,
   evaluateSecurityRequest,
@@ -25,31 +25,32 @@ import {
   validateToolArguments,
   validateVerificationPayload,
   wrapUntrustedData,
-} from './src/utils/securityPipeline.ts';
+} from './frontend/utils/securityPipeline.ts';
 import {
   attachAuthContext,
   getAuthPolicy,
   getRequestAuth,
   scrubLogMessage,
   withTimeout,
-} from './server/security.ts';
+} from './backend/security.ts';
+import { securityControls } from './backend/securityControls.ts';
 import {
   mergeCitations,
   searchPublicKnowledge,
   shouldSearchPublicData,
   type CitationMetadata,
-} from './server/publicKnowledge.ts';
+} from './backend/publicKnowledge.ts';
 import {
   buildNvidiaFallbackMessages,
   completeWithNvidia,
   isNvidiaConfigured,
   shouldUseNvidiaFallback,
   streamWithNvidia,
-} from './server/nvidiaFallback.ts';
+} from './backend/nvidiaFallback.ts';
 import {
   compactConversationHistory,
   resolveCompactionOptions,
-} from './server/contextCompactor.ts';
+} from './backend/contextCompactor.ts';
 import {
   aggregateUsageMetadata,
   buildEstimatedUsage,
@@ -57,20 +58,20 @@ import {
   extractGeminiInteractionUsage,
   type ProviderUsageMetadata,
   tokenManager,
-} from './server/tokenManager.ts';
-import { resolveGeminiApiKey } from './server/envKeys.ts';
+} from './backend/tokenManager.ts';
+import { resolveGeminiApiKey } from './backend/envKeys.ts';
 import {
   buildTeacherSystemDirective,
   detectTeachingMode,
   normalizeTeachingMode,
   shouldTeacherSearchPublicData,
-} from './server/teacherMode.ts';
+} from './backend/teacherMode.ts';
 import {
   classifyAgentCapability,
   compactPriorStepOutputs,
   resolveAgentPlanBudget,
   shouldAgentStepSearch,
-} from './server/agentOptimizer.ts';
+} from './backend/agentOptimizer.ts';
 
 dotenv.config();
 if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
@@ -1102,8 +1103,53 @@ export function createApiApp(): express.Express {
 
   // Enforce same-origin Origin checks on state-changing /api requests (CSRF defense-in-depth)
   app.use('/api', verifySameOriginCsrf);
-  // Verify Firebase ID token when provided; enforces auth when REQUIRE_AUTH=true
+  // Verify Firebase ID token when provided; enforces auth when REQUIRE_AUTH=true or in production/Netlify
   app.use('/api', attachAuthContext);
+
+  const SERVER_ADMIN_EMAIL = 'nikeshreddy3001@gmail.com';
+  const serverStartedAtMs = Date.now();
+  const VALID_ADMIN_UID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  // Enforce server-side suspension and instant session revocation on all protected /api/* endpoints
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' && (req.path === '/health' || req.path === '/config/public')) {
+      next();
+      return;
+    }
+    const auth = getRequestAuth(req);
+    if (auth.authMode !== 'firebase_verified' || !auth.uid) {
+      next();
+      return;
+    }
+    // Primary Super Admin can never be suspended or locked out
+    if (auth.emailVerified && auth.email === SERVER_ADMIN_EMAIL) {
+      next();
+      return;
+    }
+    if (securityControls.isTokenRevoked(auth.uid, auth.iat, auth.authTime)) {
+      res.status(401).json({
+        error: 'Your session has been revoked by an administrator. Please sign in again.',
+        code: 'TOKEN_REVOKED',
+      });
+      return;
+    }
+    const susp = securityControls.getSuspensionInfo(auth.uid);
+    if (susp.suspended) {
+      res.status(403).json({
+        error: susp.note
+          ? `Your account is suspended: ${susp.note}`
+          : 'Your account has been suspended by an administrator.',
+        code: 'ACCOUNT_SUSPENDED',
+      });
+      return;
+    }
+    next();
+  });
+
+  // Public non-PII operational config (used by LoginPage to honor signupsEnabled & maintenanceMode)
+  app.get('/api/config/public', calcLimiter, (_req, res) => {
+    res.json(securityControls.getPublicConfig());
+  });
 
   app.get('/api/health', (req, res) => {
     const auth = getRequestAuth(req);
@@ -1157,6 +1203,181 @@ export function createApiApp(): express.Express {
       error: 'Token usage balances are managed automatically by the server and cannot be modified.',
       code: 'METHOD_NOT_ALLOWED',
     });
+  });
+
+  // --- Admin-Only Operational Routes (Strictly Verified Super Admin, Fail Closed) ---
+  const requireAdminAuth: express.RequestHandler = (req, res, next) => {
+    const auth = getRequestAuth(req);
+    if (auth.authMode !== 'firebase_verified' || !auth.uid) {
+      res.status(401).json({
+        error: 'Verified admin authentication is required.',
+        code: 'ADMIN_AUTH_REQUIRED',
+      });
+      return;
+    }
+    if (!auth.emailVerified || auth.email !== SERVER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'Primary Super Admin privileges are required for this server operation.',
+        code: 'ADMIN_FORBIDDEN',
+      });
+      return;
+    }
+    next();
+  };
+
+  app.get('/api/admin/status', chatLimiter, requireAdminAuth, (_req, res) => {
+    const ttsCooldownRemainingMs = Math.max(0, ttsQuotaCooldownUntil - Date.now());
+    const tokenSummary = tokenManager.getAdminSummary();
+    res.json({
+      ok: true,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - serverStartedAtMs) / 1000)),
+      authPolicy: getAuthPolicy(),
+      providers: {
+        geminiConfigured: Boolean(getGeminiClient()),
+        nvidiaConfigured: isNvidiaConfigured(),
+        ttsAvailable: Boolean(getAudioGeminiClient()) && ttsCooldownRemainingMs === 0,
+        ttsCooldownRemainingMs,
+      },
+      tokens: tokenSummary,
+      securityControls: securityControls.getSummary(),
+      securityPipeline: 'active',
+    });
+  });
+
+  app.get('/api/admin/audit', chatLimiter, requireAdminAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      logs: securityControls.getAuditLogs(100),
+    });
+  });
+
+  app.post('/api/admin/users/suspend', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+    const auth = getRequestAuth(req);
+    const body = (req.body || {}) as {
+      targetUid?: unknown;
+      targetEmail?: unknown;
+      suspended?: unknown;
+      note?: unknown;
+    };
+    const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+    const targetEmail = typeof body.targetEmail === 'string' ? body.targetEmail.trim().toLowerCase() : '';
+    const suspended = body.suspended === true;
+    const note = typeof body.note === 'string' ? body.note : '';
+
+    if (!VALID_ADMIN_UID_RE.test(targetUid)) {
+      res.status(400).json({ error: 'Invalid target user ID.', code: 'INVALID_TARGET_UID' });
+      return;
+    }
+    if (targetUid === auth.uid || targetEmail === SERVER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'The primary Super Admin account cannot be suspended.',
+        code: 'PROTECTED_ACCOUNT',
+      });
+      return;
+    }
+
+    const result = securityControls.setSuspended({
+      actorUid: auth.uid!,
+      actorEmail: auth.email!,
+      targetUid,
+      targetEmail,
+      suspended,
+      note,
+    });
+    res.json({ ok: true, targetUid, suspended: result.suspended, audit: result.audit });
+  });
+
+  app.post('/api/admin/users/revoke-tokens', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+    const auth = getRequestAuth(req);
+    const body = (req.body || {}) as { targetUid?: unknown; targetEmail?: unknown };
+    const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+    const targetEmail = typeof body.targetEmail === 'string' ? body.targetEmail.trim().toLowerCase() : '';
+
+    if (!VALID_ADMIN_UID_RE.test(targetUid)) {
+      res.status(400).json({ error: 'Invalid target user ID.', code: 'INVALID_TARGET_UID' });
+      return;
+    }
+    if (targetUid === auth.uid || targetEmail === SERVER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'Cannot revoke the active Super Admin session from this panel.',
+        code: 'PROTECTED_ACCOUNT',
+      });
+      return;
+    }
+
+    const result = securityControls.revokeUserSessions({
+      actorUid: auth.uid!,
+      actorEmail: auth.email!,
+      targetUid,
+      targetEmail,
+    });
+    res.json({
+      ok: true,
+      targetUid,
+      revokedBeforeSec: result.revokedBeforeSec,
+      audit: result.audit,
+    });
+  });
+
+  app.post('/api/admin/settings', heavyLimiter, requireAdminAuth, tinyJson, (req, res) => {
+    const auth = getRequestAuth(req);
+    const body = (req.body || {}) as {
+      signupsEnabled?: unknown;
+      maintenanceMode?: unknown;
+      maintenanceMessage?: unknown;
+    };
+    const result = securityControls.updatePublicConfig({
+      actorUid: auth.uid!,
+      actorEmail: auth.email!,
+      signupsEnabled: body.signupsEnabled !== false,
+      maintenanceMode: body.maintenanceMode === true,
+      maintenanceMessage:
+        typeof body.maintenanceMessage === 'string' ? body.maintenanceMessage : '',
+    });
+    res.json({ ok: true, config: result.config, audit: result.audit });
+  });
+
+  app.post('/api/admin/tokens/reset', heavyLimiter, requireAdminAuth, tinyJson, async (req, res) => {
+    const auth = getRequestAuth(req);
+    const body = (req.body || {}) as {
+      targetUid?: unknown;
+      targetEmail?: unknown;
+      scope?: unknown;
+    };
+    const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+    const targetEmail = typeof body.targetEmail === 'string' ? body.targetEmail.trim().toLowerCase() : '';
+    const rawScope = typeof body.scope === 'string' ? body.scope.trim() : 'both';
+    const scope: 'daily' | 'monthly' | 'both' =
+      rawScope === 'daily' || rawScope === 'monthly' || rawScope === 'both' ? rawScope : 'both';
+
+    if (!VALID_ADMIN_UID_RE.test(targetUid)) {
+      res.status(400).json({
+        error: 'Invalid target user ID.',
+        code: 'INVALID_TARGET_UID',
+      });
+      return;
+    }
+
+    try {
+      const snapshot = await tokenManager.resetUserUsage(targetUid, scope);
+      const audit = securityControls.recordTokenReset({
+        actorUid: auth.uid!,
+        actorEmail: auth.email!,
+        targetUid,
+        targetEmail,
+        scope,
+      });
+      res.json({
+        ok: true,
+        targetUid,
+        scope,
+        usage: snapshot,
+        audit,
+      });
+    } catch (err) {
+      console.error('[NEXUS Admin Reset Error]', scrubLogMessage(err instanceof Error ? err.message : String(err)));
+      res.status(500).json({ error: 'Unable to reset token ledger right now.', code: 'ADMIN_RESET_ERROR' });
+    }
   });
 
   // --- Tool & Embedding Routes ---

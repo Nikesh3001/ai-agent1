@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   formatAuthError,
   requestPasswordReset,
@@ -6,14 +6,14 @@ import {
   signInWithGitHub,
   signInWithGoogle,
   signUpWithEmail,
-} from '../lib/firebase';
+} from '../../dbase/firebase';
 import {
   getPasswordStrength,
   validateEmailFormat,
   validateLoginForm,
   validateSignUpForm,
 } from '../utils/authValidation';
-import { recordUserDirectoryEntry } from '../utils/firestoreSync';
+import { recordUserDirectoryEntry } from '../../dbase/firestoreSync';
 
 interface LoginPageProps {
   onSuccess: () => void;
@@ -43,6 +43,28 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
     password?: string;
     confirmPassword?: string;
   }>({});
+  const [signupsEnabled, setSignupsEnabled] = useState(true);
+  const [maintenanceBanner, setMaintenanceBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/config/public')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || typeof data !== 'object') return;
+        if (data.signupsEnabled === false) {
+          setSignupsEnabled(false);
+          setMode((curr) => (curr === 'signup' ? 'login' : curr));
+        }
+        if (data.maintenanceMode === true && typeof data.maintenanceMessage === 'string') {
+          setMaintenanceBanner(data.maintenanceMessage);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const isBusy = loadingAction !== null;
   const passwordStrength = getPasswordStrength(password);
@@ -56,6 +78,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
 
   const switchMode = (nextMode: AuthMode) => {
     if (isBusy) return;
+    if (nextMode === 'signup' && !signupsEnabled) {
+      setErrorMessage('New account registration is currently closed by the administrator.');
+      return;
+    }
     setMode(nextMode);
     setErrorMessage(null);
     setErrorCode(null);
@@ -125,6 +151,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
     }
 
     if (mode === 'signup') {
+      if (!signupsEnabled) {
+        setErrorMessage('New account registration is currently closed by the administrator.');
+        return;
+      }
       const validation = validateSignUpForm({
         fullName,
         email,
@@ -259,9 +289,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                   type="button"
                   role="tab"
                   aria-selected={mode === 'signup'}
-                  disabled={isBusy}
+                  disabled={isBusy || !signupsEnabled}
+                  title={!signupsEnabled ? 'New sign-ups are currently closed.' : undefined}
                   onClick={() => switchMode('signup')}
-                  className={`h-10 sm:h-9 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60 ${
+                  className={`h-10 sm:h-9 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50 ${
                     mode === 'signup'
                       ? 'bg-primary-container text-on-primary-container'
                       : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high'
@@ -270,6 +301,24 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                   Sign Up
                 </button>
               </div>
+            )}
+
+            {maintenanceBanner && (
+              <div
+                role="status"
+                className="p-2.5 rounded-lg bg-surface-container-high border border-warning/50 text-xs text-on-surface flex items-start gap-2"
+              >
+                <span className="material-symbols-outlined text-base text-warning shrink-0" aria-hidden="true">
+                  engineering
+                </span>
+                <span className="leading-snug">{maintenanceBanner}</span>
+              </div>
+            )}
+
+            {!signupsEnabled && (
+              <p className="text-[11px] text-on-surface-variant leading-snug">
+                New account registration is currently closed by the administrator. Existing accounts can still log in.
+              </p>
             )}
 
             <div key={mode} className="flex flex-col gap-4 sm:gap-5 animate-fade-slide-up-soft">

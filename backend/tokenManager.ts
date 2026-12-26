@@ -883,6 +883,58 @@ export class TokenManager {
       };
     });
   }
+
+  public getAdminSummary(nowMs = Date.now()): {
+    trackedAccounts: number;
+    activeReservations: number;
+    totalDailyTokensUsed: number;
+    totalMonthlyTokensUsed: number;
+    totalAllTimeTokens: number;
+    config: TokenConfig;
+  } {
+    const windows = computeResetWindows(nowMs);
+    let totalDailyTokensUsed = 0;
+    let totalMonthlyTokensUsed = 0;
+    let totalAllTimeTokens = 0;
+    for (const acc of this.accounts.values()) {
+      if (acc.dayKey === windows.dayKey) totalDailyTokensUsed += acc.usedDaily;
+      if (acc.monthKey === windows.monthKey) totalMonthlyTokensUsed += acc.usedMonthly;
+      totalAllTimeTokens += acc.totalTokensAllTime;
+    }
+    return {
+      trackedAccounts: this.accounts.size,
+      activeReservations: this.reservations.size,
+      totalDailyTokensUsed,
+      totalMonthlyTokensUsed,
+      totalAllTimeTokens,
+      config: { ...this.config },
+    };
+  }
+
+  public async resetUserUsage(
+    userId: string,
+    scope: 'daily' | 'monthly' | 'both' = 'both',
+    nowMs = Date.now()
+  ): Promise<TokenUsageSnapshot> {
+    const safeUid = sanitizeUserId(userId);
+    return this.withUserLock(safeUid, () => {
+      const { account, windows } = this.ensureAccountLocked(safeUid, nowMs);
+      if (scope === 'daily' || scope === 'both') {
+        account.usedDaily = 0;
+        account.dailyRequestCount = 0;
+        account.dayKey = windows.dayKey;
+      }
+      if (scope === 'monthly' || scope === 'both') {
+        account.usedMonthly = 0;
+        account.monthlyRequestCount = 0;
+        account.monthKey = windows.monthKey;
+      }
+      account.updatedAt = new Date(nowMs).toISOString();
+      this.persistToDisk();
+      const reserved = this.getReservedTotal(safeUid, windows, nowMs);
+      return buildUsageSnapshot(account, this.config, reserved, nowMs);
+    });
+  }
 }
 
 export const tokenManager = new TokenManager();

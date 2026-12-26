@@ -23,7 +23,7 @@ import {
   consumeOAuthRedirectResult,
   resendVerificationEmail,
   signOutUser,
-} from './lib/firebase';
+} from '../dbase/firebase';
 import {
   ActiveWorkspaceView,
   AgentRun,
@@ -56,12 +56,17 @@ import {
   toRetrievedRefs,
 } from './utils/memoryEngine';
 import {
+  AdminPlatformSettingsDoc,
+  NON_ADMIN_PROFILE,
+  checkOwnSuspensionStatus,
+  loadCurrentAdminProfile,
   clearFirestoreSyncCaches,
   deleteCloudConversation,
   deleteCloudMemory,
   deleteCloudProject,
   ensureUserProfile,
   isCurrentUserAdmin,
+  loadAdminPlatformSettings,
   loadCloudConversations,
   loadCloudFeedback,
   loadCloudMemories,
@@ -72,7 +77,7 @@ import {
   upsertCloudMemory,
   upsertCloudMessage,
   upsertCloudProject,
-} from './utils/firestoreSync';
+} from '../dbase/firestoreSync';
 import {
   formatCurrentTime,
   loadAgentRuns,
@@ -206,6 +211,12 @@ export default function App() {
   const [tokenUsageLoading, setTokenUsageLoading] = useState(false);
   const [tokenUsageError, setTokenUsageError] = useState<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'usage'>('general');
+  const [adminProfile, setAdminProfile] = useState(NON_ADMIN_PROFILE);
+  const [suspensionState, setSuspensionState] = useState<{ suspended: boolean; note: string }>({
+    suspended: false,
+    note: '',
+  });
+  const [platformSettings, setPlatformSettings] = useState<AdminPlatformSettingsDoc | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
@@ -335,6 +346,9 @@ export default function App() {
           setIsShowingWelcome(true);
           setTokenUsage(null);
           setTokenUsageError(null);
+          setAdminProfile(NON_ADMIN_PROFILE);
+          setSuspensionState({ suspended: false, note: '' });
+          setPlatformSettings(null);
           setStorageScopeTick((t) => t + 1);
         }
         return;
@@ -361,6 +375,16 @@ export default function App() {
       setActiveProjectId(null);
       setIsShowingWelcome(scopedConvs.length === 0);
       setStorageScopeTick((t) => t + 1);
+
+      // Load non-PII platform flags and admin/suspension status
+      void loadAdminPlatformSettings().then(setPlatformSettings).catch(() => undefined);
+      if (user.emailVerified) {
+        void loadCurrentAdminProfile(user).then(setAdminProfile).catch(() => setAdminProfile(NON_ADMIN_PROFILE));
+        void checkOwnSuspensionStatus(user).then(setSuspensionState).catch(() => undefined);
+      } else {
+        setAdminProfile(NON_ADMIN_PROFILE);
+        setSuspensionState({ suspended: false, note: '' });
+      }
 
       // Cloud Firestore sync requires verified email per firestore.rules.
       if (!user.emailVerified) {
@@ -1436,6 +1460,56 @@ export default function App() {
     return <LoginPage onSuccess={closeLoginPage} />;
   }
 
+  const effectiveAdminProfile = isCurrentUserAdmin(firebaseUser)
+    ? {
+        isSuperAdmin: true,
+        isAdmin: true,
+        role: 'super_admin' as const,
+        permissions: {
+          viewUsers: true,
+          suspendUsers: true,
+          deleteUsers: true,
+          manageSettings: true,
+          viewAudit: true,
+        },
+      }
+    : adminProfile;
+  const effectiveIsAdmin = effectiveAdminProfile.isAdmin;
+
+  if (suspensionState.suspended && !isCurrentUserAdmin(firebaseUser)) {
+    return (
+      <div className="min-h-dvh w-full bg-surface-container-lowest text-on-surface flex items-center justify-center p-6">
+        <div className="max-w-md w-full p-6 rounded-xl bg-surface-container border border-error/40 flex flex-col gap-3">
+          <div className="flex items-center gap-2 text-error">
+            <span className="material-symbols-outlined text-[24px]" aria-hidden="true">
+              block
+            </span>
+            <h1 className="font-title text-lg font-semibold text-on-surface">
+              Account Suspended
+            </h1>
+          </div>
+          <p className="text-sm text-on-surface-variant leading-relaxed">
+            Access to NEXUS AI for <span className="text-on-surface font-medium">{firebaseUser?.email}</span> has been temporarily suspended by an administrator.
+          </p>
+          {suspensionState.note && (
+            <div className="p-3 rounded-lg bg-surface-container-low border border-outline-variant text-xs text-on-surface-variant">
+              Reason: {suspensionState.note}
+            </div>
+          )}
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="w-full px-4 py-2 rounded-lg bg-surface-container-high border border-outline-variant text-sm font-medium text-on-surface hover:bg-surface-container-highest transition-colors"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`h-dvh flex overflow-hidden ${surfaceBgClass} text-on-surface`}>
       <Sidebar
@@ -1627,6 +1701,21 @@ export default function App() {
             </div>
           </div>
         </header>
+
+        {/* Admin-controlled Maintenance Mode Banner */}
+        {platformSettings?.maintenanceMode && (
+          <div
+            role="status"
+            className="shrink-0 px-4 py-2 bg-surface-container-high border-b border-warning/50 flex items-center gap-2 text-xs text-on-surface"
+          >
+            <span className="material-symbols-outlined text-base text-warning shrink-0" aria-hidden="true">
+              engineering
+            </span>
+            <span className="min-w-0 truncate">
+              {platformSettings.maintenanceMessage || 'Scheduled maintenance is currently in progress.'}
+            </span>
+          </div>
+        )}
 
         {/* Non-blocking email verification banner for unverified email/password sign-ups */}
         {firebaseUser && !firebaseUser.emailVerified && (
@@ -2047,7 +2136,10 @@ export default function App() {
             <SettingsView
               settings={settings}
               firebaseUser={firebaseUser}
-              isAdmin={isCurrentUserAdmin(firebaseUser)}
+              isAdmin={effectiveIsAdmin}
+              adminProfile={effectiveAdminProfile}
+              getAuthHeaders={getAuthHeaders}
+              onPlatformSettingsChanged={setPlatformSettings}
               initialTab={settingsInitialTab}
               tokenUsage={tokenUsage}
               tokenUsageLoading={tokenUsageLoading}

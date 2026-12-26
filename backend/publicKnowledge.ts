@@ -1,7 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { isPrivateOrLoopbackHost, toSafeHttpUrl } from '../src/utils/security.ts';
-import { detectAndRedactSecrets } from '../src/utils/securityPipeline.ts';
+import { isPrivateOrLoopbackHost, toSafeHttpUrl } from '../frontend/utils/security.ts';
+import { detectAndRedactSecrets } from '../frontend/utils/securityPipeline.ts';
 
 export type PublicSourceType =
   | 'public_record'

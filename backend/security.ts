@@ -65,11 +65,17 @@ export interface RequestAuthContext {
   authMode: 'firebase_verified' | 'local_preview';
   uid: string | null;
   emailVerified: boolean;
+  email: string | null;
+  iat: number | null;
+  authTime: number | null;
 }
 
 export async function verifyFirebaseIdToken(token: string): Promise<{
   uid: string;
   emailVerified: boolean;
+  email: string | null;
+  iat: number | null;
+  authTime: number | null;
 } | null> {
   if (!projectId) return null;
   const parts = token.split('.');
@@ -113,6 +119,11 @@ export async function verifyFirebaseIdToken(token: string): Promise<{
     return {
       uid: payload.sub,
       emailVerified: Boolean(payload.email_verified),
+      email: typeof payload.email === 'string' && payload.email.trim()
+        ? payload.email.trim().toLowerCase()
+        : null,
+      iat: typeof payload.iat === 'number' ? payload.iat : null,
+      authTime: typeof payload.auth_time === 'number' ? payload.auth_time : null,
     };
   } catch {
     return null;
@@ -120,8 +131,16 @@ export async function verifyFirebaseIdToken(token: string): Promise<{
 }
 
 export function getAuthPolicy(): 'optional_preview' | 'required' {
-  return process.env.REQUIRE_AUTH === 'true' ? 'required' : 'optional_preview';
+  if (process.env.REQUIRE_AUTH === 'true') return 'required';
+  if (process.env.REQUIRE_AUTH === 'false') return 'optional_preview';
+  // Fail closed automatically in production or Netlify serverless runtimes when REQUIRE_AUTH is unset.
+  if (process.env.NODE_ENV === 'production' || Boolean(process.env.NETLIFY)) {
+    return 'required';
+  }
+  return 'optional_preview';
 }
+
+const PUBLIC_UNAUTH_PATHS = new Set(['/health', '/config/public']);
 
 export async function attachAuthContext(
   req: express.Request,
@@ -130,6 +149,7 @@ export async function attachAuthContext(
 ): Promise<void> {
   const authHeader = req.headers.authorization || '';
   const policy = getAuthPolicy();
+  const isPublicEndpoint = req.method === 'GET' && PUBLIC_UNAUTH_PATHS.has(req.path);
 
   if (authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
@@ -140,18 +160,21 @@ export async function attachAuthContext(
           authMode: 'firebase_verified',
           uid: verified.uid,
           emailVerified: verified.emailVerified,
+          email: verified.email,
+          iat: verified.iat,
+          authTime: verified.authTime,
         } satisfies RequestAuthContext;
         next();
         return;
       }
-      if (policy === 'required') {
+      if (policy === 'required' && !isPublicEndpoint) {
         res.status(401).json({ error: 'Invalid or expired authentication token.', code: 'AUTH_INVALID' });
         return;
       }
     }
   }
 
-  if (policy === 'required') {
+  if (policy === 'required' && !isPublicEndpoint) {
     res.status(401).json({ error: 'Authentication is required for this endpoint.', code: 'AUTH_REQUIRED' });
     return;
   }
@@ -160,6 +183,9 @@ export async function attachAuthContext(
     authMode: 'local_preview',
     uid: null,
     emailVerified: false,
+    email: null,
+    iat: null,
+    authTime: null,
   } satisfies RequestAuthContext;
   next();
 }
@@ -170,6 +196,9 @@ export function getRequestAuth(req: express.Request): RequestAuthContext {
       authMode: 'local_preview',
       uid: null,
       emailVerified: false,
+      email: null,
+      iat: null,
+      authTime: null,
     }
   );
 }

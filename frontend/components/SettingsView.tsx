@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import { MODEL_MODES } from '../data/seedData';
 import { TokenUsageSnapshot, UserSettings } from '../types';
-import { loadAdminUserDirectory, UserDirectoryItem } from '../utils/firestoreSync';
+import { AdminRoleProfile } from '../../dbase/adminPolicy';
+import { AdminPlatformSettingsDoc } from '../../dbase/firestoreSync';
+import { AdminConsoleSection } from './AdminConsoleSection';
 import {
   GEMINI_VOICE_META,
   GEMINI_VOICE_PRESETS,
@@ -25,6 +27,7 @@ interface SettingsViewProps {
   settings: UserSettings;
   firebaseUser?: User | null;
   isAdmin?: boolean;
+  adminProfile?: AdminRoleProfile;
   stats: {
     conversations: number;
     messages: number;
@@ -41,6 +44,8 @@ interface SettingsViewProps {
   tokenUsageLoading?: boolean;
   tokenUsageError?: string | null;
   onRefreshTokenUsage?: () => void;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
+  onPlatformSettingsChanged?: (next: AdminPlatformSettingsDoc) => void;
 }
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string; icon: string }> = [
@@ -58,6 +63,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   firebaseUser = null,
   isAdmin = false,
+  adminProfile,
   stats,
   onUpdateSettings,
   onOpenMemoryPage,
@@ -68,18 +74,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   tokenUsageLoading = false,
   tokenUsageError = null,
   onRefreshTokenUsage,
+  getAuthHeaders,
+  onPlatformSettingsChanged,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsSectionId>(initialTab);
   const [confirmClear, setConfirmClear] = useState(false);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const previewPlayerRef = useRef<PcmStreamPlayer | null>(null);
-  const [adminUsers, setAdminUsers] = useState<UserDirectoryItem[]>([]);
-  const [adminUsersLoading, setAdminUsersLoading] = useState(false);
-  const [adminUsersError, setAdminUsersError] = useState<string | null>(null);
+
+  const effectiveIsAdmin = Boolean(
+    isAdmin && (!adminProfile || adminProfile.isAdmin) && firebaseUser?.emailVerified
+  );
+  const effectiveActiveTab: SettingsSectionId =
+    activeTab === 'admin_users' && !effectiveIsAdmin ? 'general' : activeTab;
 
   useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
+    setActiveTab(initialTab === 'admin_users' && !effectiveIsAdmin ? 'general' : initialTab);
+  }, [initialTab, effectiveIsAdmin]);
 
   useEffect(() => {
     return () => {
@@ -108,28 +119,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     player.enqueueText(`Hi! I am ${targetVoice}, your ${meta.tone.toLowerCase()} ${meta.gender} assistant voice.`, turnId);
     player.finishTurn(turnId);
   };
-
-  useEffect(() => {
-    if (activeTab !== 'admin_users' || !isAdmin || !firebaseUser) return;
-    let cancelled = false;
-    setAdminUsersLoading(true);
-    setAdminUsersError(null);
-    loadAdminUserDirectory(firebaseUser)
-      .then((rows) => {
-        if (!cancelled) setAdminUsers(rows);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setAdminUsersError('Unable to load registered users. Make sure your admin email is verified and rules are deployed.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setAdminUsersLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, isAdmin, firebaseUser]);
 
   const ToggleRow: React.FC<{
     title: string;
@@ -179,11 +168,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         >
           {[
             ...SETTINGS_SECTIONS,
-            ...(isAdmin
-              ? [{ id: 'admin_users' as SettingsSectionId, label: 'Users (Admin)', icon: 'group' }]
+            ...(effectiveIsAdmin
+              ? [{ id: 'admin_users' as SettingsSectionId, label: 'Admin Console', icon: 'admin_panel_settings' }]
               : []),
           ].map((sec) => {
-            const active = activeTab === sec.id;
+            const active = effectiveActiveTab === sec.id;
             return (
               <button
                 key={sec.id}
@@ -211,7 +200,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {/* Settings Panel */}
         <div className="md:col-span-8 lg:col-span-9 flex flex-col gap-4">
-          {activeTab === 'general' && (
+          {effectiveActiveTab === 'general' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">General</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -262,7 +251,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'appearance' && (
+          {effectiveActiveTab === 'appearance' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">Appearance</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -320,7 +309,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'models' && (
+          {effectiveActiveTab === 'models' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">AI Models</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -365,7 +354,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'personalization' && (
+          {effectiveActiveTab === 'personalization' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">
                 Personalization
@@ -406,7 +395,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'memory' && (
+          {effectiveActiveTab === 'memory' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-title text-base font-semibold text-on-surface">Memory</h2>
@@ -433,7 +422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'voice' && (
+          {effectiveActiveTab === 'voice' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">Voice</h2>
               <ToggleRow
@@ -502,7 +491,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'privacy' && (
+          {effectiveActiveTab === 'privacy' && (
             <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
               <h2 className="font-title text-base font-semibold text-on-surface">
                 Data &amp; Privacy
@@ -552,7 +541,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </section>
           )}
 
-          {activeTab === 'usage' && (
+          {effectiveActiveTab === 'usage' && (
             <div className="flex flex-col gap-4">
               <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -858,97 +847,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           )}
 
-          {activeTab === 'admin_users' && isAdmin && (
-            <section className="p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-title text-base font-semibold text-on-surface">
-                    Registered Users (Admin Only)
-                  </h2>
-                  <p className="text-xs text-on-surface-variant mt-0.5">
-                    Account metadata saved in Firebase Firestore. Passwords are never stored here — Firebase Authentication hashes and protects them separately.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={adminUsersLoading || !firebaseUser}
-                  onClick={() => {
-                    if (!firebaseUser) return;
-                    setAdminUsersLoading(true);
-                    setAdminUsersError(null);
-                    loadAdminUserDirectory(firebaseUser)
-                      .then(setAdminUsers)
-                      .catch(() => setAdminUsersError('Unable to refresh user directory.'))
-                      .finally(() => setAdminUsersLoading(false));
-                  }}
-                  className="px-3 py-1.5 rounded-md bg-surface-container-low border border-outline-variant text-xs font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-60"
-                >
-                  {adminUsersLoading ? 'Refreshing…' : 'Refresh'}
-                </button>
-              </div>
-
-              {adminUsersError && (
-                <div
-                  role="alert"
-                  className="p-3 rounded-lg bg-error-container/40 border border-error/40 text-xs text-on-error-container"
-                >
-                  {adminUsersError}
-                </div>
-              )}
-
-              {adminUsersLoading && adminUsers.length === 0 ? (
-                <p className="text-xs text-on-surface-variant py-4">Loading registered accounts…</p>
-              ) : adminUsers.length === 0 ? (
-                <p className="text-xs text-on-surface-variant py-4">
-                  No user records yet. Accounts appear here as users sign up or sign in.
-                </p>
-              ) : (
-                <div className="overflow-x-auto rounded-lg border border-outline-variant/70">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-surface-container-low text-on-surface-variant border-b border-outline-variant/70">
-                      <tr>
-                        <th className="px-3 py-2.5 font-medium">Name</th>
-                        <th className="px-3 py-2.5 font-medium">Email</th>
-                        <th className="px-3 py-2.5 font-medium">Provider</th>
-                        <th className="px-3 py-2.5 font-medium">Verified</th>
-                        <th className="px-3 py-2.5 font-medium">Last Active</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-outline-variant/50">
-                      {adminUsers.map((u) => (
-                        <tr key={u.uid} className="bg-surface-container hover:bg-surface-container-high/50">
-                          <td className="px-3 py-2.5 text-on-surface font-medium whitespace-nowrap">
-                            {u.displayName}
-                          </td>
-                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap">
-                            {u.email}
-                          </td>
-                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap">
-                            {u.provider === 'google.com'
-                              ? 'Google'
-                              : u.provider === 'github.com'
-                              ? 'GitHub'
-                              : u.provider === 'password'
-                              ? 'Email / Password'
-                              : 'Unknown'}
-                          </td>
-                          <td className="px-3 py-2.5 whitespace-nowrap">
-                            <span className={u.emailVerified ? 'text-success' : 'text-warning'}>
-                              {u.emailVerified ? 'Yes' : 'Pending'}
-                            </span>
-                          </td>
-                          <td className="px-3 py-2.5 text-on-surface-variant whitespace-nowrap tabular-nums">
-                            {u.lastLoginAtMs
-                              ? new Date(u.lastLoginAtMs).toLocaleString()
-                              : '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
+          {effectiveActiveTab === 'admin_users' && effectiveIsAdmin && (
+            <AdminConsoleSection
+              firebaseUser={firebaseUser}
+              adminProfile={adminProfile}
+              getAuthHeaders={getAuthHeaders}
+              onPlatformSettingsChanged={onPlatformSettingsChanged}
+              onRefreshOwnTokenUsage={onRefreshTokenUsage}
+            />
           )}
         </div>
       </div>

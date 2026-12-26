@@ -22,17 +22,144 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isSuspended(userId) {
+      return exists(/databases/$(database)/documents/admin_user_controls/$(userId))
+        && get(/databases/$(database)/documents/admin_user_controls/$(userId)).data.suspended == true;
+    }
+
+    function isProtectedSuperAdminUid(userId) {
+      return exists(/databases/$(database)/documents/user_directory/$(userId))
+        && get(/databases/$(database)/documents/user_directory/$(userId)).data.email == 'nikeshreddy3001@gmail.com';
+    }
+
+    function isDelegatedAdminUid(userId) {
+      return exists(/databases/$(database)/documents/admin_roles/$(userId));
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'nikeshreddy3001@gmail.com';
+    }
+
     function isVerifiedOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true
+        && (isSuperAdmin() || !isSuspended(userId));
     }
 
     function isAdmin() {
-      return isSignedIn()
-        && request.auth.token.email_verified == true
-        && (
-          request.auth.token.email == 'nikeshreddy3001@gmail.com'
-          || request.auth.token.admin == true
+      return isSuperAdmin()
+        || (
+          isSignedIn()
+          && request.auth.token.email_verified == true
+          && !isSuspended(request.auth.uid)
+          && isDelegatedAdminUid(request.auth.uid)
         );
+    }
+
+    function hasAdminPermission(perm) {
+      return isSuperAdmin()
+        || (
+          isSignedIn()
+          && request.auth.token.email_verified == true
+          && !isSuspended(request.auth.uid)
+          && isDelegatedAdminUid(request.auth.uid)
+          && 'permissions' in get(/databases/$(database)/documents/admin_roles/$(request.auth.uid)).data
+          && get(/databases/$(database)/documents/admin_roles/$(request.auth.uid)).data.permissions is map
+          && perm in get(/databases/$(database)/documents/admin_roles/$(request.auth.uid)).data.permissions
+          && get(/databases/$(database)/documents/admin_roles/$(request.auth.uid)).data.permissions[perm] == true
+        );
+    }
+
+    function isValidAdminPermissions(perms) {
+      return perms is map
+        && perms.keys().hasAll(['viewUsers', 'suspendUsers', 'deleteUsers', 'manageSettings', 'viewAudit'])
+        && perms.keys().hasOnly(['viewUsers', 'suspendUsers', 'deleteUsers', 'manageSettings', 'viewAudit'])
+        && perms.viewUsers is bool
+        && perms.suspendUsers is bool
+        && perms.deleteUsers is bool
+        && perms.manageSettings is bool
+        && perms.viewAudit is bool;
+    }
+
+    function isValidAdminRole(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'permissions', 'grantedBy', 'grantedAt', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'permissions', 'grantedBy', 'grantedAt', 'updatedBy', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.email != 'nikeshreddy3001@gmail.com'
+        && data.role in ['moderator', 'support', 'operations', 'auditor', 'custom']
+        && isValidAdminPermissions(data.permissions)
+        && (
+          data.permissions.viewUsers == true
+          || data.permissions.suspendUsers == true
+          || data.permissions.deleteUsers == true
+          || data.permissions.manageSettings == true
+          || data.permissions.viewAudit == true
+        )
+        && data.grantedBy is string && data.grantedBy.size() >= 3 && data.grantedBy.size() <= 254
+        && data.grantedAt is timestamp
+        && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254
+        && data.updatedBy == request.auth.token.email
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUserControl(data, userId) {
+      return data.keys().hasAll(['uid', 'targetEmail', 'suspended', 'note', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'targetEmail', 'suspended', 'note', 'updatedBy', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.targetEmail is string && data.targetEmail.size() <= 254
+        && data.suspended is bool
+        && (data.suspended == false || (
+          data.uid != request.auth.uid
+          && data.targetEmail != 'nikeshreddy3001@gmail.com'
+          && !isProtectedSuperAdminUid(userId)
+          && (isSuperAdmin() || !isDelegatedAdminUid(userId))
+        ))
+        && data.note is string && data.note.size() <= 500
+        && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254
+        && data.updatedBy == request.auth.token.email
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminPlatformSettings(data) {
+      return data.keys().hasAll(['signupsEnabled', 'maintenanceMode', 'maintenanceMessage', 'defaultDailyTokens', 'defaultMonthlyTokens', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['signupsEnabled', 'maintenanceMode', 'maintenanceMessage', 'defaultDailyTokens', 'defaultMonthlyTokens', 'updatedBy', 'updatedAt'])
+        && data.signupsEnabled is bool
+        && data.maintenanceMode is bool
+        && data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300
+        && data.defaultDailyTokens is int && data.defaultDailyTokens >= 100 && data.defaultDailyTokens <= 5000000
+        && data.defaultMonthlyTokens is int && data.defaultMonthlyTokens >= 1000 && data.defaultMonthlyTokens <= 50000000
+        && data.defaultMonthlyTokens >= data.defaultDailyTokens
+        && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254
+        && data.updatedBy == request.auth.token.email
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorEmail', 'action', 'targetUid', 'targetEmail', 'details', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'targetUid', 'targetEmail', 'details', 'createdAt'])
+        && data.actorUid is string && data.actorUid == request.auth.uid && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.actorEmail == request.auth.token.email
+        && data.action in [
+          'USER_DELETED',
+          'BULK_UNVERIFIED_DELETED',
+          'USER_SUSPENDED',
+          'USER_RESTORED',
+          'SESSION_REVOKED',
+          'TOKENS_RESET',
+          'ADMIN_GRANTED',
+          'ADMIN_ROLE_UPDATED',
+          'ADMIN_REVOKED',
+          'SETTINGS_UPDATED'
+        ]
+        && data.targetUid is string && data.targetUid.size() <= 128
+        && data.targetEmail is string && data.targetEmail.size() <= 254
+        && data.details is string && data.details.size() <= 500
+        && data.createdAt is timestamp;
     }
 
     function isValidDirectoryEntry(data, userId) {
@@ -41,7 +168,14 @@ service cloud.firestore {
         && data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
-        && (!('email' in request.auth.token) || request.auth.token.email == null || data.email == request.auth.token.email)
+        && (
+          ('email' in request.auth.token && request.auth.token.email is string && data.email == request.auth.token.email)
+          || (
+            (!('email' in request.auth.token) || request.auth.token.email == null)
+            && data.email != 'nikeshreddy3001@gmail.com'
+            && data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+          )
+        )
         && data.provider in ['google.com', 'github.com', 'password', 'unknown']
         && data.emailVerified is bool && data.emailVerified == (request.auth.token.email_verified == true)
         && data.createdAt is timestamp
@@ -126,8 +260,8 @@ service cloud.firestore {
     }
 
     match /user_directory/{userId} {
-      allow get: if isValidId(userId) && isAdmin();
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && (hasAdminPermission('viewUsers') || hasAdminPermission('deleteUsers') || hasAdminPermission('suspendUsers'));
+      allow list: if hasAdminPermission('viewUsers');
       allow create: if isValidId(userId)
         && isSignedIn()
         && request.auth.uid == userId
@@ -137,17 +271,107 @@ service cloud.firestore {
       allow update: if isValidId(userId)
         && isSignedIn()
         && request.auth.uid == userId
+        && (isSuperAdmin() || !isSuspended(userId))
         && isValidDirectoryEntry(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().lastLoginAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'provider', 'emailVerified', 'lastLoginAt']);
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId)
+        && hasAdminPermission('deleteUsers')
+        && userId != request.auth.uid
+        && !isProtectedSuperAdminUid(userId)
+        && (!('email' in existing()) || existing().email != 'nikeshreddy3001@gmail.com')
+        && (isSuperAdmin() || !isDelegatedAdminUid(userId));
+    }
+
+    match /admin_roles/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId && request.auth.token.email_verified == true));
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isSuperAdmin()
+        && userId != request.auth.uid
+        && isValidAdminRole(incoming(), userId)
+        && incoming().grantedBy == request.auth.token.email
+        && incoming().grantedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isSuperAdmin()
+        && userId != request.auth.uid
+        && isValidAdminRole(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().grantedBy == existing().grantedBy
+        && incoming().grantedAt == existing().grantedAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'updatedBy', 'updatedAt']);
+      allow delete: if isValidId(userId)
+        && isSuperAdmin()
+        && userId != request.auth.uid
+        && (!('email' in existing()) || existing().email != 'nikeshreddy3001@gmail.com');
+    }
+
+    match /admin_user_controls/{userId} {
+      allow get: if isValidId(userId) && (hasAdminPermission('viewUsers') || hasAdminPermission('suspendUsers') || (isSignedIn() && request.auth.uid == userId && request.auth.token.email_verified == true));
+      allow list: if hasAdminPermission('viewUsers') || hasAdminPermission('suspendUsers');
+      allow create: if isValidId(userId)
+        && hasAdminPermission('suspendUsers')
+        && !isProtectedSuperAdminUid(userId)
+        && (isSuperAdmin() || !isDelegatedAdminUid(userId))
+        && isValidAdminUserControl(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && hasAdminPermission('suspendUsers')
+        && !isProtectedSuperAdminUid(userId)
+        && (isSuperAdmin() || !isDelegatedAdminUid(userId))
+        && isValidAdminUserControl(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['targetEmail', 'suspended', 'note', 'updatedBy', 'updatedAt']);
+      allow delete: if isValidId(userId)
+        && hasAdminPermission('deleteUsers')
+        && userId != request.auth.uid
+        && !isProtectedSuperAdminUid(userId)
+        && (!('targetEmail' in existing()) || existing().targetEmail != 'nikeshreddy3001@gmail.com')
+        && (isSuperAdmin() || !isDelegatedAdminUid(userId));
+    }
+
+    match /admin_settings/{settingId} {
+      allow get: if settingId == 'platform' && isSignedIn();
+      allow list: if hasAdminPermission('manageSettings') || hasAdminPermission('viewAudit');
+      allow create: if settingId == 'platform'
+        && hasAdminPermission('manageSettings')
+        && isValidAdminPlatformSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if settingId == 'platform'
+        && hasAdminPermission('manageSettings')
+        && isValidAdminPlatformSettings(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'signupsEnabled',
+          'maintenanceMode',
+          'maintenanceMessage',
+          'defaultDailyTokens',
+          'defaultMonthlyTokens',
+          'updatedBy',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /admin_audit_logs/{logId} {
+      allow get: if isValidId(logId) && hasAdminPermission('viewAudit');
+      allow list: if hasAdminPermission('viewAudit');
+      allow create: if isValidId(logId)
+        && isAdmin()
+        && isValidAdminAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isVerifiedOwner(userId) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && (isVerifiedOwner(userId) || hasAdminPermission('viewUsers'));
+      allow list: if hasAdminPermission('viewUsers');
       allow create: if isValidId(userId)
         && isVerifiedOwner(userId)
         && isValidUserProfile(incoming(), userId)
