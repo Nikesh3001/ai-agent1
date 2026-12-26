@@ -5,6 +5,7 @@ import {
   MemoryItem,
   ModelMode,
   ProjectItem,
+  TeachingMode,
   ToolId,
   UserSettings,
 } from '../types';
@@ -75,6 +76,13 @@ export const AI_TOOLS: ToolDefinition[] = [
     colorClass: 'text-primary',
   },
   {
+    id: 'AI Teacher',
+    title: 'AI Teacher',
+    description: 'Adaptive tutor with 9 modes, quizzes & Telugu.',
+    icon: 'school',
+    colorClass: 'text-primary',
+  },
+  {
     id: 'Voice Mode',
     title: 'Voice Mode',
     description: 'Full-screen real-time voice dialogue.',
@@ -88,6 +96,34 @@ export const AI_TOOLS: ToolDefinition[] = [
     icon: 'smart_toy',
     colorClass: 'text-secondary',
   },
+];
+
+export interface TeachingModeDef {
+  id: TeachingMode;
+  label: string;
+  icon: string;
+  hint: string;
+}
+
+export const TEACHING_MODES: TeachingModeDef[] = [
+  { id: 'learn', label: 'Learn', icon: 'menu_book', hint: 'Teach one concept from scratch with a check-in question' },
+  { id: 'practice', label: 'Practice', icon: 'edit_note', hint: 'Exercises and coding problems' },
+  { id: 'quiz', label: 'Quiz', icon: 'quiz', hint: 'One question at a time with feedback' },
+  { id: 'revision', label: 'Revision', icon: 'history_edu', hint: 'Recap previously studied concepts' },
+  { id: 'research', label: 'Research', icon: 'biotech', hint: 'Papers, docs, methodology & limitations' },
+  { id: 'project', label: 'Project', icon: 'construction', hint: 'Learn step by step by building' },
+  { id: 'exam', label: 'Exam', icon: 'assignment', hint: 'Short notes & 2/5/10/15-mark answers' },
+  { id: 'interview', label: 'Interview', icon: 'work', hint: 'Technical mock interview prep' },
+  { id: 'debug', label: 'Debug', icon: 'bug_report', hint: 'Guided root-cause debugging' },
+];
+
+export const TEACHER_QUICK_ACTIONS: Array<{ label: string; prompt: string }> = [
+  { label: 'Explain simply', prompt: 'Explain simply' },
+  { label: 'Give an example', prompt: 'Give an example' },
+  { label: 'Go deeper', prompt: 'Go deeper' },
+  { label: 'Test me', prompt: 'Test me' },
+  { label: 'Revise', prompt: 'Revise' },
+  { label: 'Continue', prompt: 'Continue' },
 ];
 
 export interface ModelCategoryDef {

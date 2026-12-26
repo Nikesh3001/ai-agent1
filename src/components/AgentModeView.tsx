@@ -31,6 +31,7 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
   const [goalInput, setGoalInput] = useState(initialGoal);
   const [activeRun, setActiveRun] = useState<AgentRun | null>(runs[0] ?? null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
 
   const pausedRef = useRef(false);
   const stoppedRef = useRef(false);
@@ -143,6 +144,8 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
           throw new Error(data.error || 'Step execution failed.');
         }
 
+        const stepTokens = typeof data.tokensUsed === 'number' ? data.tokensUsed : 0;
+        const stepElapsed = typeof data.elapsedMs === 'number' ? data.elapsedMs : 0;
         const doneSteps = workingRun.steps.map((s, idx) =>
           idx === i
             ? {
@@ -154,7 +157,12 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
               }
             : s
         );
-        workingRun = { ...workingRun, steps: doneSteps };
+        workingRun = {
+          ...workingRun,
+          steps: doneSteps,
+          totalTokensUsed: (workingRun.totalTokensUsed ?? 0) + stepTokens,
+          elapsedMs: (workingRun.elapsedMs ?? 0) + stepElapsed,
+        };
         setActiveRun(workingRun);
         onSaveRun(workingRun);
       } catch (err: any) {
@@ -227,6 +235,25 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
       if (epoch !== runEpochRef.current) return;
       if (!res.ok) throw new Error(data.error || 'Failed to plan task.');
 
+      if (data.unsupported) {
+        const unsupportedRun: AgentRun = {
+          ...newRun,
+          status: 'unsupported',
+          steps: [],
+          finalSummary: data.message || data.reason || 'This local action cannot be executed from the browser.',
+          totalTokensUsed: 0,
+          elapsedMs: typeof data.elapsedMs === 'number' ? data.elapsedMs : 0,
+          unsupportedInfo: {
+            appName: data.appName,
+            reason: data.reason,
+            commands: data.commands,
+          },
+        };
+        setActiveRun(unsupportedRun);
+        onSaveRun(unsupportedRun);
+        return;
+      }
+
       const plannedSteps: AgentStep[] = (data.steps || []).map((s: any, idx: number) => ({
         id: `step-${idx + 1}`,
         title: s.title || `Step ${idx + 1}`,
@@ -240,6 +267,8 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
         ...newRun,
         status: 'running',
         steps: plannedSteps,
+        totalTokensUsed: typeof data.tokensUsed === 'number' ? data.tokensUsed : 0,
+        elapsedMs: typeof data.elapsedMs === 'number' ? data.elapsedMs : 0,
       };
       setActiveRun(plannedRun);
       onSaveRun(plannedRun);
@@ -446,15 +475,39 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
           <div className="p-4 sm:p-5 rounded-xl bg-surface-container border border-outline-variant flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-xs text-on-surface-variant">
-                  <span className="font-mono uppercase tracking-wider text-secondary">
-                    {activeRun.status.replace('_', ' ')}
+                <div className="flex flex-wrap items-center gap-2 text-xs text-on-surface-variant">
+                  <span
+                    className={`font-mono uppercase tracking-wider ${
+                      activeRun.status === 'unsupported' ? 'text-warning' : 'text-secondary'
+                    }`}
+                  >
+                    {activeRun.status === 'unsupported'
+                      ? 'cannot run locally'
+                      : activeRun.status.replace('_', ' ')}
                   </span>
                   {totalSteps > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
                         {completedCount} / {totalSteps} steps ({progressPct}%)
+                      </span>
+                    </>
+                  )}
+                  {typeof activeRun.totalTokensUsed === 'number' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {activeRun.totalTokensUsed.toLocaleString('en-US')} tokens
+                      </span>
+                    </>
+                  )}
+                  {typeof activeRun.elapsedMs === 'number' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {activeRun.elapsedMs < 1000
+                          ? `${activeRun.elapsedMs}ms`
+                          : `${(activeRun.elapsedMs / 1000).toFixed(1)}s`}
                       </span>
                     </>
                   )}
@@ -518,13 +571,66 @@ export const AgentModeView: React.FC<AgentModeViewProps> = ({
             )}
           </div>
 
-          {/* Step-by-Step Timeline */}
-          {activeRun.status === 'planning' ? (
+          {/* Unsupported Local Action Notice (0 tokens, honest failure) */}
+          {activeRun.status === 'unsupported' ? (
+            <div className="p-5 rounded-xl bg-warning-container/20 border border-warning/40 flex flex-col gap-4">
+              <div className="flex items-start gap-3">
+                <span className="material-symbols-outlined text-xl text-warning shrink-0 mt-0.5" aria-hidden="true">
+                  desktop_access_disabled
+                </span>
+                <div className="min-w-0 flex-1">
+                  <h3 className="font-title text-sm font-semibold text-on-surface">
+                    {activeRun.unsupportedInfo?.appName
+                      ? `Cannot launch ${activeRun.unsupportedInfo.appName} from the browser`
+                      : 'Cannot run this local OS action from the browser'}
+                  </h3>
+                  <p className="text-sm text-on-surface-variant mt-1">
+                    {activeRun.unsupportedInfo?.reason ||
+                      'NEXUS runs in a web browser/cloud server and has no access to your computer operating system. Stopped immediately using 0 AI tokens.'}
+                  </p>
+                </div>
+              </div>
+
+              {activeRun.unsupportedInfo?.commands && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['Windows', activeRun.unsupportedInfo.commands.windows],
+                      ['macOS', activeRun.unsupportedInfo.commands.macos],
+                      ['Linux', activeRun.unsupportedInfo.commands.linux],
+                    ] as const
+                  ).map(([osLabel, cmd]) => (
+                    <div
+                      key={osLabel}
+                      className="p-3 rounded-lg bg-surface-container border border-outline-variant flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-medium text-on-surface-variant">{osLabel}</div>
+                        <code className="text-xs font-mono text-on-surface break-all">{cmd}</code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(cmd);
+                          setCopiedCmd(osLabel);
+                          setTimeout(() => setCopiedCmd(null), 1500);
+                        }}
+                        aria-label={`Copy ${osLabel} command`}
+                        className="px-2 py-1 rounded bg-surface-container-high border border-outline-variant text-[11px] font-medium text-on-surface hover:border-primary/50 shrink-0"
+                      >
+                        {copiedCmd === osLabel ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : activeRun.status === 'planning' ? (
             <div className="p-6 rounded-xl bg-surface-container border border-outline-variant flex items-center gap-3 text-sm text-on-surface-variant">
               <span className="material-symbols-outlined text-xl text-primary animate-spin" aria-hidden="true">
                 progress_activity
               </span>
-              <span>Generating structured multi-step execution plan…</span>
+              <span>Generating lean execution plan…</span>
             </div>
           ) : (
             <div className="flex flex-col gap-3">

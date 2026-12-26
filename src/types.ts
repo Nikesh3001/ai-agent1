@@ -7,8 +7,20 @@ export type ToolId =
   | 'Data Analysis'
   | 'Code Execution'
   | 'Document Analysis'
+  | 'AI Teacher'
   | 'Voice Mode'
   | 'Agent Mode';
+
+export type TeachingMode =
+  | 'learn'
+  | 'practice'
+  | 'quiz'
+  | 'revision'
+  | 'research'
+  | 'project'
+  | 'exam'
+  | 'interview'
+  | 'debug';
 
 export type ModelMode =
   | 'fast'
@@ -178,9 +190,20 @@ export interface AgentStep {
 export interface AgentRun {
   id: string;
   goal: string;
-  status: 'idle' | 'planning' | 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'stopped';
+  status: 'idle' | 'planning' | 'running' | 'paused' | 'awaiting_approval' | 'completed' | 'stopped' | 'unsupported';
   steps: AgentStep[];
   finalSummary?: string;
+  totalTokensUsed?: number;
+  elapsedMs?: number;
+  unsupportedInfo?: {
+    appName?: string;
+    reason?: string;
+    commands?: {
+      windows: string;
+      macos: string;
+      linux: string;
+    };
+  };
   createdAt: number;
 }
 

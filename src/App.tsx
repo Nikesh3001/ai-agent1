@@ -40,6 +40,7 @@ import {
   ProjectItem,
   RetrievedMemoryRef,
   SecurityPipelineReport,
+  TeachingMode,
   TokenUsageSnapshot,
   ToolId,
   UserSettings,
@@ -186,6 +187,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [composerValue, setComposerValue] = useState('');
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
+  const [teachingMode, setTeachingMode] = useState<TeachingMode>('learn');
+  const [teluguExplanation, setTeluguExplanation] = useState(false);
   const [modelMode, setModelMode] = useState<ModelMode>(() => loadSettings().defaultModelMode);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
@@ -587,6 +590,12 @@ export default function App() {
             messages: payloadMessages,
             modelMode,
             activeTool: toolUsed,
+            ...(toolUsed === 'AI Teacher'
+              ? {
+                  teachingMode,
+                  teluguExplanation,
+                }
+              : {}),
             projectPrompt: projectPrompt || '',
             memoryContext: memoryContextForTurn,
             customInstructions: settings.customInstructions,
@@ -850,6 +859,8 @@ export default function App() {
       settings.responseTone,
       settings.streamResponses,
       feedbackGuidance,
+      teachingMode,
+      teluguExplanation,
       cloudSyncUser,
       activeModelObj.label,
       getAuthHeaders,
@@ -1737,7 +1748,14 @@ export default function App() {
           <>
             <main className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-6 sm:py-8">
               {isShowingWelcome || !activeConversation ? (
-                <WelcomeScreen userName={settings.userName} />
+                <WelcomeScreen
+                  userName={settings.userName}
+                  onStartTeacher={() => {
+                    setActiveTool('AI Teacher');
+                    setTeachingMode('learn');
+                    setTimeout(() => composerInputRef.current?.focus(), 0);
+                  }}
+                />
               ) : (
                 <ChatMessageList
                   messages={activeConversation.messages}
@@ -1788,6 +1806,15 @@ export default function App() {
               onChange={setComposerValue}
               onSelectTool={setActiveTool}
               onSelectModel={setModelMode}
+              teachingMode={teachingMode}
+              teluguExplanation={teluguExplanation}
+              onSelectTeachingMode={setTeachingMode}
+              onToggleTeluguExplanation={() => setTeluguExplanation((v) => !v)}
+              onQuickTeacherAction={(prompt) => {
+                if (!isStreaming) {
+                  void handleSendMessage(prompt, 'AI Teacher');
+                }
+              }}
               onAddAttachments={handleAddAttachments}
               onAttachRecordedAudio={(file) => void handleAttachRecordedAudio(file)}
               onRemoveAttachment={handleRemoveAttachment}

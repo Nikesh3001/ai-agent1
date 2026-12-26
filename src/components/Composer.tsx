@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AI_TOOLS, MODEL_MODES } from '../data/seedData';
-import { AttachmentItem, ModelMode, ToolId } from '../types';
+import { AI_TOOLS, MODEL_MODES, TEACHER_QUICK_ACTIONS, TEACHING_MODES } from '../data/seedData';
+import { AttachmentItem, ModelMode, TeachingMode, ToolId } from '../types';
 import { mergeTranscriptSegments } from '../utils/voicePipeline';
 import { buildDictationValue, mapSpeechErrorToMessage } from '../utils/voiceTyping';
 import {
@@ -31,6 +31,11 @@ interface ComposerProps {
   onStopStreaming: () => void;
   onOpenVoiceMode: () => void;
   onOpenAgentMode: () => void;
+  teachingMode?: TeachingMode;
+  teluguExplanation?: boolean;
+  onSelectTeachingMode?: (mode: TeachingMode) => void;
+  onToggleTeluguExplanation?: () => void;
+  onQuickTeacherAction?: (prompt: string) => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -53,6 +58,11 @@ export const Composer: React.FC<ComposerProps> = ({
   onStopStreaming,
   onOpenVoiceMode,
   onOpenAgentMode,
+  teachingMode = 'learn',
+  teluguExplanation = false,
+  onSelectTeachingMode,
+  onToggleTeluguExplanation,
+  onQuickTeacherAction,
 }) => {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
@@ -622,7 +632,7 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* ADVANCED AI TOOLS POPOVER (10 Tools) */}
+        {/* ADVANCED AI TOOLS POPOVER (11 Tools) */}
         {toolsOpen && (
           <div
             role="menu"
@@ -937,6 +947,118 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
+          {/* AI TEACHER CONTROL BAR */}
+          {activeTool === 'AI Teacher' && (
+            <div
+              role="region"
+              aria-label="AI Teacher controls"
+              className="flex flex-col gap-2 px-3 py-2.5 rounded-lg bg-surface-container-high/90 border border-primary/30"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 min-w-0">
+                  <span className="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">
+                    school
+                  </span>
+                  <span className="font-label text-xs font-semibold text-on-surface truncate">
+                    NEXUS AI Teacher
+                  </span>
+                  <span className="hidden sm:inline text-[11px] text-on-surface-variant truncate">
+                    · One concept &amp; one question at a time
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    aria-pressed={teluguExplanation}
+                    onClick={() => onToggleTeluguExplanation?.()}
+                    title="Explain in Telugu while keeping technical terms in English"
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium transition-colors ${
+                      teluguExplanation
+                        ? 'bg-primary-container/30 text-primary border-primary/50'
+                        : 'bg-surface-container text-on-surface-variant border-outline-variant hover:text-on-surface hover:bg-surface-container-highest'
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                      translate
+                    </span>
+                    <span>Telugu</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTool(null)}
+                    aria-label="Exit AI Teacher mode"
+                    title="Exit AI Teacher mode"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      close
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar"
+                role="group"
+                aria-label="Teaching modes"
+              >
+                {TEACHING_MODES.map((m) => {
+                  const selected = teachingMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      aria-pressed={selected}
+                      title={m.hint}
+                      onClick={() => {
+                        onSelectTeachingMode?.(m.id);
+                        inputRef.current?.focus();
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap border transition-colors shrink-0 ${
+                        selected
+                          ? 'bg-primary-container/35 text-primary border-primary/60'
+                          : 'bg-surface-container text-on-surface-variant border-outline-variant/80 hover:text-on-surface hover:bg-surface-container-highest'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                        {m.icon}
+                      </span>
+                      <span>{m.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar"
+                role="group"
+                aria-label="Adaptive learning shortcuts"
+              >
+                <span className="text-[10px] uppercase tracking-wider text-on-surface-variant/80 shrink-0 pr-0.5">
+                  Adapt:
+                </span>
+                {TEACHER_QUICK_ACTIONS.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    disabled={isStreaming}
+                    onClick={() => {
+                      if (onQuickTeacherAction) {
+                        onQuickTeacherAction(action.prompt);
+                      } else {
+                        onChange(action.prompt);
+                        inputRef.current?.focus();
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-surface-container border border-outline-variant/70 text-[11px] text-on-surface-variant hover:text-primary hover:border-primary/40 hover:bg-surface-container-highest whitespace-nowrap transition-colors shrink-0 disabled:opacity-50"
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <label htmlFor="composer-input" className="sr-only">
             Message NEXUS AI
           </label>
@@ -954,7 +1076,17 @@ export const Composer: React.FC<ComposerProps> = ({
                 }
               }
             }}
-            placeholder="Ask anything, explore ideas, or create something..."
+            placeholder={
+              activeTool === 'AI Teacher'
+                ? teachingMode === 'debug'
+                  ? 'Paste your code or error message to debug step by step...'
+                  : teachingMode === 'exam'
+                  ? 'Ask for short notes or 2/5/10/15-mark exam answers...'
+                  : teachingMode === 'quiz'
+                  ? 'Tell me a topic to quiz you on, or answer my last question...'
+                  : 'What would you like to learn? (e.g., Teach me recursion from scratch)'
+                : 'Ask anything, explore ideas, or create something...'
+            }
             className="w-full resize-none bg-transparent border-0 p-0 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-0 font-body text-[16px] leading-[26px]"
           />
 
