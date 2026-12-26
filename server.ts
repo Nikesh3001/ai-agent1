@@ -38,6 +38,16 @@ import { securityControls } from './backend/securityControls.ts';
 import { agentApprovalStore } from './backend/agentApprovalStore.ts';
 import { StreamingSecretRedactor } from './backend/streamingRedactor.ts';
 import {
+  buildUntrustedMediaEnvelope,
+  screenBinaryAttachment,
+  type MediaScreeningResult,
+} from './backend/mediaScreening.ts';
+import {
+  createDefaultRateLimitStore,
+  InMemoryRateLimitStore,
+  type RateLimitStore,
+} from './backend/rateLimiter.ts';
+import {
   mergeCitations,
   searchPublicKnowledge,
   shouldSearchPublicData,
@@ -399,17 +409,15 @@ function sanitizeIncomingMessages(
 const MAX_RATE_LIMIT_ENTRIES = 5_000;
 const MAX_CONCURRENCY_ENTRIES = 5_000;
 
-function createRateLimiter(maxRequests: number, windowMs: number) {
-  const hits = new Map<string, number[]>();
-  const sweep = setInterval(() => {
-    const now = Date.now();
-    for (const [k, v] of hits.entries()) {
-      if (v.length === 0 || now - v[v.length - 1] >= windowMs) hits.delete(k);
-    }
-  }, windowMs);
-  sweep.unref?.();
+function createRateLimiter(maxRequests: number, windowMs: number, store: RateLimitStore) {
+  if (store instanceof InMemoryRateLimitStore) {
+    const sweep = setInterval(() => {
+      store.sweep(windowMs);
+    }, windowMs);
+    sweep.unref?.();
+  }
 
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  return async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const auth = getRequestAuth(req);
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const isAuthenticated = Boolean(auth.uid);
@@ -417,24 +425,30 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
     // Apply stricter quota to unauthenticated callers in optional_preview mode (least privilege)
     const effectiveLimit = isAuthenticated ? maxRequests : Math.max(5, Math.floor(maxRequests / 3));
     const key = `${req.path}:${identity}`;
-    const now = Date.now();
-    const recent = (hits.get(key) || []).filter((ts) => now - ts < windowMs);
-    if (recent.length >= effectiveLimit) {
-      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - recent[0])) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.status(429).json({
-        error: `Too many requests. Please wait ${retryAfterSec}s before retrying.`,
-        code: 'RATE_LIMITED',
+    try {
+      const outcome = await store.check(key, effectiveLimit, windowMs);
+      res.setHeader('X-RateLimit-Limit', String(effectiveLimit));
+      res.setHeader('X-RateLimit-Remaining', String(outcome.remaining));
+      if (!outcome.allowed) {
+        const retryAfterSec = Math.max(1, outcome.retryAfterSec || 1);
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error: `Too many requests. Please wait ${retryAfterSec}s before retrying.`,
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+      next();
+    } catch (err) {
+      console.error(
+        '[NEXUS RateLimit Error]',
+        scrubLogMessage(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        error: 'Rate-limiting verification is temporarily unavailable. Please retry shortly.',
+        code: 'RATE_LIMIT_UNAVAILABLE',
       });
-      return;
     }
-    recent.push(now);
-    if (!hits.has(key) && hits.size >= MAX_RATE_LIMIT_ENTRIES) {
-      const oldestKey = hits.keys().next().value;
-      if (oldestKey !== undefined) hits.delete(oldestKey);
-    }
-    hits.set(key, recent);
-    next();
   };
 }
 
@@ -808,27 +822,50 @@ function resolveThinkingLevel(
   return isComplexPrompt ? 'medium' : 'low';
 }
 
-function buildContentBlocks(msg: IncomingMessage, nonceTag: string): Array<Record<string, unknown>> {
+function buildContentBlocks(
+  msg: IncomingMessage,
+  nonceTag: string,
+  mediaScreenings?: WeakMap<object, MediaScreeningResult>
+): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
 
   if (msg.attachments && msg.attachments.length > 0) {
     for (const att of msg.attachments) {
+      const screening = mediaScreenings?.get(att);
+      const screeningMeta = screening
+        ? { flagged: screening.flagged, findingLabels: screening.findings.map((f) => f.label) }
+        : undefined;
+
       if (isAllowedRasterImageMime(att.mimeType) && att.dataBase64) {
+        const mime = normalizeMimeType(att.mimeType);
+        blocks.push({
+          type: 'text',
+          text: buildUntrustedMediaEnvelope('image', att.name, mime, nonceTag, screeningMeta),
+        });
         blocks.push({
           type: 'image',
-          mime_type: normalizeMimeType(att.mimeType),
+          mime_type: mime,
           data: att.dataBase64,
         });
       } else if (normalizeMimeType(att.mimeType) === 'application/pdf' && att.dataBase64) {
+        blocks.push({
+          type: 'text',
+          text: buildUntrustedMediaEnvelope('pdf_document', att.name, 'application/pdf', nonceTag, screeningMeta),
+        });
         blocks.push({
           type: 'document',
           mime_type: 'application/pdf',
           data: att.dataBase64,
         });
       } else if (isAllowedAudioMime(att.mimeType) && att.dataBase64) {
+        const mime = normalizeMimeType(att.mimeType);
+        blocks.push({
+          type: 'text',
+          text: buildUntrustedMediaEnvelope('audio', att.name, mime, nonceTag, screeningMeta),
+        });
         blocks.push({
           type: 'audio',
-          mime_type: normalizeMimeType(att.mimeType),
+          mime_type: mime,
           data: att.dataBase64,
         });
       } else if (att.textContent) {
@@ -1112,9 +1149,10 @@ export function createApiApp(): express.Express {
   const mediumJson = express.json({ limit: '1mb' });
   const chatJson = express.json({ limit: '25mb' });
 
-  const calcLimiter = createRateLimiter(30, 60_000);
-  const chatLimiter = createRateLimiter(45, 60_000);
-  const heavyLimiter = createRateLimiter(20, 60_000);
+  const rateLimitStore = createDefaultRateLimitStore();
+  const calcLimiter = createRateLimiter(30, 60_000, rateLimitStore);
+  const chatLimiter = createRateLimiter(45, 60_000, rateLimitStore);
+  const heavyLimiter = createRateLimiter(20, 60_000, rateLimitStore);
   const aiConcurrencyGuard = createConcurrencyGuard(3);
   const ttsConcurrencyGuard = createConcurrencyGuard(6);
 
@@ -1305,6 +1343,10 @@ export function createApiApp(): express.Express {
       tokens: tokenSummary,
       securityControls: securityControls.getSummary(),
       agentApprovals: agentApprovalStore.getPersistenceStatus(),
+      rateLimiting: {
+        mode: rateLimitStore.mode,
+        crossInstanceSafe: rateLimitStore.mode === 'supabase',
+      },
       securityPipeline: 'active',
     });
   });
@@ -1874,40 +1916,85 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    // Substitute sanitized/redacted content across ALL turns (prevents secret/zero-width/canary bypasses in prior history)
+    const mediaScreenings = new WeakMap<object, MediaScreeningResult>();
+    const mediaFindings: typeof secEval.report.findings = [];
+    let mediaShouldBlock = false;
+    let mediaRedactions = 0;
+
+    // Substitute sanitized/redacted content across ALL turns and screen binary PDF/image/audio attachments
     const zeroWidthRe = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
     const safeMessages: IncomingMessage[] = messages.map((m, idx) => {
+      const sanitizedAtts = m.attachments?.map((att, aIdx) => {
+        const nextAtt =
+          idx === messages.length - 1
+            ? { ...att, textContent: secEval.sanitizedAttachments[aIdx]?.textContent }
+            : {
+                ...att,
+                textContent: att.textContent
+                  ? detectAndRedactSecrets(att.textContent.replace(zeroWidthRe, '')).redactedText
+                  : undefined,
+              };
+        if (nextAtt.dataBase64) {
+          const screened = screenBinaryAttachment({
+            name: nextAtt.name,
+            mimeType: nextAtt.mimeType,
+            dataBase64: nextAtt.dataBase64,
+          });
+          mediaScreenings.set(nextAtt, screened);
+          if (screened.shouldBlock) mediaShouldBlock = true;
+          if (screened.redactionCount > 0) mediaRedactions += screened.redactionCount;
+          if (screened.findings.length > 0) {
+            mediaFindings.push(...screened.findings.slice(0, 4));
+          }
+        }
+        return nextAtt;
+      });
+
       if (idx === messages.length - 1) {
-        return {
-          ...m,
-          content: secEval.sanitizedPrompt,
-          attachments: m.attachments?.map((att, aIdx) => ({
-            ...att,
-            textContent: secEval.sanitizedAttachments[aIdx]?.textContent,
-          })),
-        };
+        return { ...m, content: secEval.sanitizedPrompt, attachments: sanitizedAtts };
       }
       if (m.role === 'assistant') {
-        const cleanedAssistant = sanitizeServerOutput(m.content).safeText;
-        return {
-          ...m,
-          content: cleanedAssistant,
-          attachments: m.attachments?.map((att) => ({
-            ...att,
-            textContent: att.textContent ? detectAndRedactSecrets(att.textContent.replace(zeroWidthRe, '')).redactedText : undefined,
-          })),
-        };
+        return { ...m, content: sanitizeServerOutput(m.content).safeText, attachments: sanitizedAtts };
       }
-      const cleanedUser = detectAndRedactSecrets(m.content.replace(zeroWidthRe, '')).redactedText;
       return {
         ...m,
-        content: cleanedUser,
-        attachments: m.attachments?.map((att) => ({
-          ...att,
-          textContent: att.textContent ? detectAndRedactSecrets(att.textContent.replace(zeroWidthRe, '')).redactedText : undefined,
-        })),
+        content: detectAndRedactSecrets(m.content.replace(zeroWidthRe, '')).redactedText,
+        attachments: sanitizedAtts,
       };
     });
+
+    if (mediaFindings.length > 0) {
+      secEval.report.findings = [...secEval.report.findings, ...mediaFindings].slice(0, 12);
+      secEval.report.redactionCount += mediaRedactions;
+      secEval.report.riskScore = Math.min(100, secEval.report.riskScore + (mediaShouldBlock ? 60 : 25));
+      secEval.report.riskLevel =
+        secEval.report.riskScore >= 80
+          ? 'critical'
+          : secEval.report.riskScore >= 50
+          ? 'high'
+          : secEval.report.riskScore >= 25
+          ? 'medium'
+          : 'low';
+      secEval.report.categories = Array.from(
+        new Set([...secEval.report.categories, ...mediaFindings.map((f) => f.category)])
+      );
+      if (mediaShouldBlock) {
+        secEval.report.action = 'block';
+        secEval.report.reason =
+          mediaFindings[0]?.label || 'High-risk embedded instructions detected in uploaded media attachment.';
+        res.status(403).json({
+          error: 'Uploaded media attachment was blocked by NEXUS Security Policy due to high-risk embedded instructions.',
+          code: 'SECURITY_BLOCKED',
+          securityReport: secEval.report,
+        });
+        return;
+      }
+      if (secEval.report.action === 'allow') {
+        secEval.report.action = 'allow_with_isolation';
+        secEval.report.reason =
+          'Embedded media text/metadata contained instruction-like patterns and was isolated inside nonce-tagged untrusted boundaries.';
+      }
+    }
 
     const simpleTurn = isSimpleConversationalTurn(safeMessages, activeTool, secEval.report.riskScore);
     const latestText = (safeMessages[safeMessages.length - 1]?.content || '').trim();
@@ -2049,7 +2136,7 @@ export function createApiApp(): express.Express {
 
     const structuredHistory = modelMessages.map((m) => ({
       type: m.role === 'user' ? ('user_input' as const) : ('model_output' as const),
-      content: buildContentBlocks(m, secEval.nonceTag),
+      content: buildContentBlocks(m, secEval.nonceTag, mediaScreenings),
     }));
 
     const initialInput =

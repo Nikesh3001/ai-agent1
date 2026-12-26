@@ -77,3 +77,84 @@ $$;
 
 REVOKE ALL ON FUNCTION public.nexus_cas_state(TEXT, BIGINT, JSONB) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.nexus_cas_state(TEXT, BIGINT, JSONB) TO service_role;
+
+-- Shared cross-instance fixed-window rate-limiting table & atomic RPC.
+-- Enables consistent API rate limiting across multiple Express / Netlify Function instances.
+CREATE TABLE IF NOT EXISTS public.nexus_rate_limits (
+  bucket_key TEXT PRIMARY KEY CHECK (length(bucket_key) BETWEEN 1 AND 256),
+  window_start TIMESTAMPTZ NOT NULL,
+  hit_count INTEGER NOT NULL CHECK (hit_count >= 1),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.nexus_rate_limits ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.nexus_rate_limits FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.nexus_rate_limits TO service_role;
+
+CREATE OR REPLACE FUNCTION public.nexus_check_rate_limit(
+  p_bucket_key TEXT,
+  p_max_requests INTEGER,
+  p_window_ms BIGINT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := now();
+  v_window INTERVAL;
+  v_row public.nexus_rate_limits%ROWTYPE;
+  v_retry_sec INTEGER;
+BEGIN
+  IF p_bucket_key IS NULL OR length(p_bucket_key) < 1 OR length(p_bucket_key) > 256 THEN
+    RAISE EXCEPTION 'invalid bucket_key';
+  END IF;
+  IF p_max_requests IS NULL OR p_max_requests < 1 THEN
+    RAISE EXCEPTION 'invalid max_requests';
+  END IF;
+  IF p_window_ms IS NULL OR p_window_ms < 1000 THEN
+    RAISE EXCEPTION 'invalid window_ms';
+  END IF;
+
+  v_window := (p_window_ms || ' milliseconds')::interval;
+
+  INSERT INTO public.nexus_rate_limits (bucket_key, window_start, hit_count, updated_at)
+  VALUES (p_bucket_key, v_now, 1, v_now)
+  ON CONFLICT (bucket_key) DO UPDATE
+  SET
+    window_start = CASE
+      WHEN v_now - public.nexus_rate_limits.window_start >= v_window THEN v_now
+      ELSE public.nexus_rate_limits.window_start
+    END,
+    hit_count = CASE
+      WHEN v_now - public.nexus_rate_limits.window_start >= v_window THEN 1
+      ELSE public.nexus_rate_limits.hit_count + 1
+    END,
+    updated_at = v_now
+  RETURNING * INTO v_row;
+
+  IF v_row.hit_count > p_max_requests THEN
+    v_retry_sec := GREATEST(
+      1,
+      CEIL(EXTRACT(EPOCH FROM ((v_row.window_start + v_window) - v_now)))::INTEGER
+    );
+    RETURN jsonb_build_object(
+      'allowed', false,
+      'remaining', 0,
+      'retry_after_sec', v_retry_sec
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'allowed', true,
+    'remaining', GREATEST(0, p_max_requests - v_row.hit_count),
+    'retry_after_sec', 0
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.nexus_check_rate_limit(TEXT, INTEGER, BIGINT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.nexus_check_rate_limit(TEXT, INTEGER, BIGINT) TO service_role;
+

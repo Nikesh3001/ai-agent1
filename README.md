@@ -11,7 +11,7 @@ An intelligent multimodal AI workspace for reasoning, research, code synthesis, 
 ![Defense](https://img.shields.io/badge/Security-6--Layer_Defense--in--Depth-8b5cf6)
 
 > [!IMPORTANT]
-> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its controlled prompt-injection & privacy benchmark (`0%` false positives, `0%` false negatives) and **134/134** automated tests across prompt security, streaming redaction, SSRF/TLS IP pinning, server-enforced agent approvals, Supabase CAS multi-instance concurrency, Firestore rules invariants, memory embedding validation, admin policy, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and known limitations.
+> **Highlighted Security Result:** NEXUS AI passes **32/32 (100%)** on its core prompt-injection & privacy benchmark, **27/27 (100%)** on its extended red-team benchmark (multi-turn, multilingual ES/FR/DE/PT/ZH/RU/AR/JA/HI, indirect document/SSRF, extraction, memory poisoning, and combined attacks), and **151/151** automated tests across prompt security, multimodal binary media screening, streaming redaction, SSRF/TLS IP pinning, server-enforced agent approvals, shared rate limiting, Supabase CAS error-handling & concurrency, local lockfile persistence, Firestore rules invariants, memory embedding validation, admin policy, voice, auth, and token accounting. See [Prompt Injection Defense & Benchmarks](#prompt-injection-defense--benchmarks) for details and known limitations.
 
 ---
 
@@ -363,13 +363,17 @@ For multi-instance serverless deployments (such as Netlify Functions), Supabase 
 
 ### Activation Steps
 
-1. **Create the table & atomic RPC** — Open your Supabase project's **SQL Editor**, paste the contents of [`dbase/supabase_state.sql`](dbase/supabase_state.sql), and run it once. This creates `public.nexus_security_state` (Row Level Security enabled, zero `anon`/`authenticated` policies) and `public.nexus_cas_state()` (compare-and-swap function granted exclusively to `service_role`).
+1. **Create the tables & atomic RPCs** — Open your Supabase project's **SQL Editor**, paste the contents of [`dbase/supabase_state.sql`](dbase/supabase_state.sql), and run it once. This creates:
+   - `public.nexus_security_state` + `public.nexus_cas_state()` (CAS transactional state for token balances, suspensions/revocations, audit logs, and agent approvals)
+   - `public.nexus_rate_limits` + `public.nexus_check_rate_limit()` (shared cross-instance fixed-window rate limiting)
+   All tables have Row Level Security enabled with zero `anon`/`authenticated` policies, and RPCs are granted exclusively to `service_role`.
 2. **Add server-only environment variables** — In your hosting provider (e.g., Netlify → **Site configuration → Environment variables**) or local `.env`, set:
    - `SUPABASE_URL` — your project's `https://<project-ref>.supabase.co` URL
    - `SUPABASE_SERVICE_ROLE_KEY` — your project's **service_role** key (never prefix with `VITE_` or expose it in frontend code)
-3. **Redeploy & verify** — Trigger a fresh deploy/restart. The server automatically switches from local JSON (`/tmp` on serverless) to Supabase (`mode: "external"`, `durable: true`, `crossInstanceSafe: true`). Authenticated primary admins can confirm the active mode via `GET /api/admin/status`.
+   - `RATE_LIMIT_FAIL_CLOSED` — optional (`"true"` rejects requests when the shared rate limiter is unreachable; default falls back to bounded per-instance limits with a scrubbed warning)
+3. **Redeploy & verify** — Trigger a fresh deploy/restart and run `npm run verify:supabase` to verify schema presence, concurrent CAS writes, atomic rate-limit enforcement, and anonymous-key denial (when `SUPABASE_ANON_KEY` is provided). Authenticated primary admins can confirm active state & rate-limiting modes via `GET /api/admin/status`.
 
-> **Security & Failure Behavior:** All reads and writes require HTTPS without embedded URL credentials, redact leaked JWT/Bearer tokens from error messages, and use optimistic compare-and-swap retries to prevent concurrent overspending, approval replay, or lost audit events. When Supabase is configured but unreachable, auth suspension/revocation checks fail closed with HTTP `503`.
+> **Security & Failure Behavior:** All reads and writes require HTTPS without embedded URL credentials, redact leaked JWT/Bearer tokens from error messages, never cache unconfirmed writes ahead of remote confirmation, and propagate failed writes loudly via `flush()`/`refresh()` and `transact()`. When Supabase is configured but unreachable, auth suspension/revocation checks fail closed with HTTP `503`.
 
 ---
 
@@ -385,8 +389,14 @@ npm run dev
 # Type-check codebase
 npm run lint
 
-# Run all automated tests
+# Run all unit, security, multimodal, rate-limit, and red-team tests (151/151)
 npm test
+
+# Run live Firestore Security Rules tests against Firebase Local Emulator (requires Java 17+ & firebase-tools)
+npm run test:emulator
+
+# Verify live production Supabase schema, CAS concurrency, rate-limit RPC & RLS
+npm run verify:supabase
 
 # Build frontend bundle for production
 npm run build

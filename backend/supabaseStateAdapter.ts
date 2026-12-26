@@ -81,6 +81,8 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
   private cachedSnapshot: T | null = null;
   private cachedVersion = 0;
   private pendingOps: Promise<void> = Promise.resolve();
+  private lastWriteError: Error | null = null;
+  private confirmedCommitCount = 0;
 
   constructor(options: {
     url: string;
@@ -135,14 +137,27 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
     }
   }
 
+  private normalizeError(err: unknown): Error {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redactErrorText(rawMsg);
+    return new Error(safeMsg);
+  }
+
   private async readRemote(): Promise<SupabaseRow<T> | null> {
     const endpoint = `${this.baseUrl}/rest/v1/nexus_security_state?store_key=eq.${encodeURIComponent(
       this.storeKey
     )}&select=payload,version`;
-    const res = await this.fetchWithTimeout(endpoint, {
-      method: 'GET',
-      headers: this.buildHeaders(),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchWithTimeout(endpoint, {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      });
+    } catch (err) {
+      throw new Error(
+        `${this.storeName} Supabase read error: ${this.normalizeError(err).message}`
+      );
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(
@@ -166,15 +181,22 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
 
   private async compareAndSwapRemote(expectedVersion: number, nextPayload: T): Promise<CasRpcResponse> {
     const endpoint = `${this.baseUrl}/rest/v1/rpc/nexus_cas_state`;
-    const res = await this.fetchWithTimeout(endpoint, {
-      method: 'POST',
-      headers: this.buildHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        p_store_key: this.storeKey,
-        p_expected_version: expectedVersion,
-        p_payload: nextPayload,
-      }),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchWithTimeout(endpoint, {
+        method: 'POST',
+        headers: this.buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          p_store_key: this.storeKey,
+          p_expected_version: expectedVersion,
+          p_payload: nextPayload,
+        }),
+      });
+    } catch (err) {
+      throw new Error(
+        `${this.storeName} Supabase CAS write error: ${this.normalizeError(err).message}`
+      );
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(
@@ -188,23 +210,42 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
     };
   }
 
+  public getLastWriteError(): Error | null {
+    return this.lastWriteError;
+  }
+
+  public getConfirmedVersion(): number {
+    return this.cachedVersion;
+  }
+
+  public getConfirmedCommitCount(): number {
+    return this.confirmedCommitCount;
+  }
+
   public load(): T | null {
     return this.cachedSnapshot ? structuredClone(this.cachedSnapshot) : null;
   }
 
+  /**
+   * Queues a remote CAS write WITHOUT updating cachedSnapshot until Supabase confirms it.
+   * Any write failure is captured on lastWriteError and rethrown by flush() / refresh().
+   * Prefer transact() for security-critical state changes that need immediate confirmation.
+   */
   public save(nextState: T): void {
     const cloned = structuredClone(nextState);
-    this.cachedSnapshot = structuredClone(cloned);
-    const queued = this.transact(() => ({ next: cloned, result: undefined })).then(
-      () => undefined,
-      (err) => {
+    const queued = this.pendingOps.then(async () => {
+      try {
+        await this.transact(() => ({ next: cloned, result: undefined }));
+      } catch (err) {
+        const safeErr = this.normalizeError(err);
+        this.lastWriteError = safeErr;
         console.error(
           `[NEXUS ${this.storeName}] Failed to persist state to Supabase:`,
-          redactErrorText(err instanceof Error ? err.message : String(err))
+          safeErr.message
         );
       }
-    );
-    this.pendingOps = this.pendingOps.then(() => queued);
+    });
+    this.pendingOps = queued;
   }
 
   public async refresh(): Promise<void> {
@@ -221,6 +262,20 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
 
   public async flush(): Promise<void> {
     await this.pendingOps;
+    if (this.lastWriteError) {
+      const err = this.lastWriteError;
+      this.lastWriteError = null;
+      throw err;
+    }
+  }
+
+  public async verifyConnectivity(): Promise<{ ok: true; version: number } | { ok: false; error: string }> {
+    try {
+      const remote = await this.readRemote();
+      return { ok: true, version: remote ? remote.version : 0 };
+    } catch (err) {
+      return { ok: false, error: this.normalizeError(err).message };
+    }
   }
 
   public async transact<R>(fn: (current: T | null) => { next?: T; result: R }): Promise<R> {
@@ -241,6 +296,8 @@ export class SupabaseStateAdapter<T> implements AtomicStateAdapter<T> {
       if (cas.ok) {
         this.cachedSnapshot = structuredClone(outcome.next);
         this.cachedVersion = cas.version;
+        this.confirmedCommitCount += 1;
+        this.lastWriteError = null;
         return outcome.result;
       }
 

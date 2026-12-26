@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test dbase/adminPolicy.test.ts dbase/firestore.rules.test.ts frontend/utils/*.test.ts backend/*.test.ts"
+    "test": "tsx --test dbase/adminPolicy.test.ts dbase/firestore.rules.test.ts frontend/utils/*.test.ts backend/*.test.ts",
+    "test:emulator": "firebase emulators:exec --only firestore \"tsx --test dbase/firestore.emulator.test.ts\"",
+    "verify:supabase": "tsx scripts/verify-supabase.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

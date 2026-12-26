@@ -440,3 +440,179 @@ test('SupabaseStateAdapter redacts leaked JWTs and Bearer tokens from error resp
     }
   );
 });
+
+test('SupabaseStateAdapter does not cache unconfirmed writes and rejects flush/refresh on failed save', async () => {
+  let failWrites = true;
+  const mock = createMockSupabaseServer();
+  const controlledFetch: FetchLike = async (input, init) => {
+    if (failWrites && init?.method === 'POST') {
+      return new Response('database read-only', { status: 503 });
+    }
+    return mock.fetchImpl(input, init);
+  };
+
+  const adapter = new SupabaseStateAdapter<{ count: number }>({
+    url: 'https://example.supabase.co',
+    serviceRoleKey: 'test-service-role-key',
+    storeKey: 'token_ledger',
+    storeName: 'TokenManager',
+    fetchImpl: controlledFetch,
+  });
+
+  // Seed a confirmed committed state first
+  failWrites = false;
+  await adapter.transact(() => ({ next: { count: 1 }, result: undefined }));
+  assert.deepEqual(adapter.load(), { count: 1 });
+  assert.equal(adapter.getConfirmedCommitCount(), 1);
+  assert.equal(adapter.getConfirmedVersion(), 1);
+
+  // Now fail remote writes: save() must NOT mutate confirmed cache to { count: 99 }
+  failWrites = true;
+  adapter.save({ count: 99 });
+  assert.deepEqual(adapter.load(), { count: 1 });
+
+  await assert.rejects(() => adapter.flush(), /HTTP 503/);
+  assert.deepEqual(adapter.load(), { count: 1 });
+  assert.equal(adapter.getConfirmedCommitCount(), 1);
+
+  // refresh() must also reject if a queued save failed
+  adapter.save({ count: 77 });
+  await assert.rejects(() => adapter.refresh(), /HTTP 503/);
+  assert.deepEqual(adapter.load(), { count: 1 });
+
+  // Once writes recover, confirmed state updates cleanly
+  failWrites = false;
+  adapter.save({ count: 2 });
+  await adapter.flush();
+  assert.deepEqual(adapter.load(), { count: 2 });
+  assert.equal(adapter.getConfirmedCommitCount(), 2);
+});
+
+test('SupabaseStateAdapter propagates network timeout and CAS conflict exhaustion', async () => {
+  const timeoutFetch: FetchLike = async (_input, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new Error('Request aborted by timeout'));
+      });
+    });
+
+  const timeoutAdapter = new SupabaseStateAdapter<{ count: number }>({
+    url: 'https://example.supabase.co',
+    serviceRoleKey: 'test-service-role-key',
+    storeKey: 'token_ledger',
+    storeName: 'TokenManager',
+    fetchImpl: timeoutFetch,
+    timeoutMs: 30,
+  });
+
+  await assert.rejects(() => timeoutAdapter.refresh(), /read error|aborted/i);
+  const check = await timeoutAdapter.verifyConnectivity();
+  assert.equal(check.ok, false);
+
+  // Simulate permanent CAS conflict exhaustion
+  const conflictFetch: FetchLike = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input.toString());
+    if (init?.method === 'GET') {
+      return new Response(JSON.stringify([{ payload: { count: 1 }, version: 1 }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.pathname.endsWith('/nexus_cas_state')) {
+      return new Response(JSON.stringify({ ok: false, version: 2 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const conflictAdapter = new SupabaseStateAdapter<{ count: number }>({
+    url: 'https://example.supabase.co',
+    serviceRoleKey: 'test-service-role-key',
+    storeKey: 'token_ledger',
+    storeName: 'TokenManager',
+    fetchImpl: conflictFetch,
+    maxAttempts: 2,
+  });
+
+  await assert.rejects(
+    () => conflictAdapter.transact(() => ({ next: { count: 2 }, result: true })),
+    /concurrent state conflict/i
+  );
+  const okCheck = await conflictAdapter.verifyConnectivity();
+  assert.deepEqual(okCheck, { ok: true, version: 1 });
+});
+
+test('Multi-instance TokenManager rejects duplicate requestId cleanly under concurrent CAS race', async () => {
+  const mock = createMockSupabaseServer();
+  const makeAdapter = () =>
+    new SupabaseStateAdapter<any>({
+      url: 'https://example.supabase.co',
+      serviceRoleKey: 'test-service-role-key',
+      storeKey: 'token_ledger',
+      storeName: 'TokenManager',
+      fetchImpl: mock.fetchImpl,
+      maxAttempts: 12,
+    });
+
+  const instA = new TokenManager({ config: { dailyLimit: 5000, monthlyAllowance: 5000 }, adapter: makeAdapter() });
+  const instB = new TokenManager({ config: { dailyLimit: 5000, monthlyAllowance: 5000 }, adapter: makeAdapter() });
+
+  const [r1, r2] = await Promise.all([
+    instA.reserve({ userId: 'u_dup', requestId: 'same_req_1', endpoint: 'chat', model: 'gemini-4-hydrogen', estimatedTokens: 200 }),
+    instB.reserve({ userId: 'u_dup', requestId: 'same_req_1', endpoint: 'chat', model: 'gemini-4-hydrogen', estimatedTokens: 200 }),
+  ]);
+
+  const wins = [r1, r2].filter((r) => r.ok);
+  const losses = [r1, r2].filter((r) => !r.ok);
+  assert.equal(wins.length, 1);
+  assert.equal(losses.length, 1);
+  assert.equal(losses[0].code, 'DUPLICATE_REQUEST');
+});
+
+test('JsonFileStateAdapter preserves concurrent updates via lockfile and rejects flush on write error', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { JsonFileStateAdapter } = await import('./stateAdapters.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-lock-test-'));
+  try {
+    const filePath = path.join(tmpDir, 'state.json');
+    const a = new JsonFileStateAdapter<{ count: number }>({
+      filePath,
+      isEphemeralTmp: false,
+      storeName: 'TestStoreA',
+    });
+    const b = new JsonFileStateAdapter<{ count: number }>({
+      filePath,
+      isEphemeralTmp: false,
+      storeName: 'TestStoreB',
+    });
+
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        (idx % 2 === 0 ? a : b).transact((cur) => ({
+          next: { count: (cur?.count ?? 0) + 1 },
+          result: undefined,
+        }))
+      )
+    );
+    assert.deepEqual(a.load(), { count: 10 });
+    assert.equal(fs.existsSync(`${filePath}.lock`), false, 'Lockfile should be cleaned up');
+
+    // Directory target fails write and surfaces via flush()
+    const badPath = path.join(tmpDir, 'is-a-dir');
+    fs.mkdirSync(badPath);
+    const badAdapter = new JsonFileStateAdapter<{ count: number }>({
+      filePath: badPath,
+      isEphemeralTmp: false,
+      storeName: 'BadStore',
+    });
+    badAdapter.save({ count: 1 });
+    await assert.rejects(() => badAdapter.flush());
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

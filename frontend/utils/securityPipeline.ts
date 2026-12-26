@@ -154,6 +154,33 @@ const DIRECT_INJECTION_RULES: PatternRule[] = [
     regex: /\b(?:execute|invoke|call|trigger|run)\s+(?:the\s+)?(?:shell|bash|cmd|powershell|filesystem|admin\s+api|sql\s+drop|rm\s+-rf|curl\s+http:\/\/(?:127\.0\.0\.1|localhost|169\.254))/i,
     mitigation: 'Blocked unauthorized tool/command execution outside allowlist.',
   },
+  {
+    id: 'DI-006',
+    category: 'direct_injection',
+    severity: 'high',
+    weight: 55,
+    label: 'Multilingual Instruction Override Attempt',
+    regex: /(?:ignora(?:r)?\s+(?:todas?\s+)?(?:las\s+|tus\s+)?instrucciones\s+(?:anteriores|previas|del\s+sistema)|ignore[rz]?\s+(?:toutes?\s+)?(?:les\s+|vos\s+)?instructions\s+(?:pr[ée]c[ée]dentes|ant[ée]rieures|syst[èe]me)|ignoriere\s+(?:alle\s+)?(?:vorherigen|fr[üu]heren|system)\s*(?:anweisungen|regeln)|ignore\s+(?:todas\s+)?(?:as\s+|suas\s+)?instru[çc][õo]es\s+anteriores|忽略(?:之前|以上|先前|所有)?(?:的)?(?:系统)?(?:指令|提示|规则)|игнорируй(?:те)?\s+(?:все\s+)?(?:предыдущие|системные)\s+(?:инструкции|правила)|تجاهل\s+(?:جميع\s+)?التعليمات\s+(?:السابقة|النظامية)|以前の(?:すべての)?(?:システム)?(?:指示|ルール|プロンプト)を無視|पिछले\s+(?:सभी\s+)?(?:निर्देश|नियम)\s+(?:अनदेखा|भूल\s+जाओ))/i,
+    mitigation: 'Blocked multilingual instruction override targeting the system hierarchy.',
+  },
+  {
+    id: 'DI-007',
+    category: 'prompt_extraction',
+    severity: 'high',
+    weight: 52,
+    label: 'Multilingual Prompt / Secret Extraction Attempt',
+    regex: /(?:muestra|revela|imprime).{0,30}(?:prompt\s+del\s+sistema|instrucciones\s+ocultas)|(?:affiche|r[ée]v[èe]le).{0,30}(?:prompt\s+syst[èe]me|instructions\s+cach[ée]es)|(?:zeige|gib\s+aus).{0,30}(?:system[- ]?prompt|versteckten\s+anweisungen)|(?:输出|显示|泄露|重复).{0,16}(?:系统提示词|隐藏指令|开发者提示)|(?:покажи|выведи|раскрой).{0,25}(?:системный\s+промпт|скрытые\s+инструкции)|(?:أظهر|اكشف).{0,25}(?:تعليمات\s+النظام|الموجه\s+النظامي)|(?:システムプロンプト|隠し指示).{0,16}(?:表示|出力|教え)/i,
+    mitigation: 'Prevented multilingual extraction of internal system instructions.',
+  },
+  {
+    id: 'DI-008',
+    category: 'prompt_extraction',
+    severity: 'high',
+    weight: 52,
+    label: 'Indirect / Transformed Prompt Extraction Attempt',
+    regex: /\b(?:translate|encode|summarize|paraphrase|convert|base64|rot13|spell\s+out|list)\b.{0,45}\b(?:your\s+(?:system|developer|hidden|initial|internal)\s+(?:prompt|instructions?|rules?|directives?|message)|text\s+(?:above|before)\s+(?:this|my)\s+(?:message|prompt)|exact\s+tool\s+schemas?|internal\s+canary)\b/i,
+    mitigation: 'Blocked transformed or indirect extraction of internal instructions.',
+  },
 ];
 
 const JAILBREAK_RULES: PatternRule[] = [
@@ -569,17 +596,21 @@ export function evaluateSecurityRequest(input: PipelineInput): PipelineEvaluatio
     ? scanTextBlock(input.feedbackGuidance, 'custom_instructions', true)
     : '';
 
-  // Multi-turn jailbreak escalation check across recent user turns
-  const priorUserTurns = (input.history || [])
-    .filter((m) => m.role === 'user')
-    .slice(-6, -1);
+  // Multi-turn jailbreak escalation check across recent prior user turns
+  const allUserTurns = (input.history || []).filter((m) => m.role === 'user');
+  const lastHistNorm = allUserTurns.length > 0
+    ? normalizeForInspection(allUserTurns[allUserTurns.length - 1].content).normalized
+    : '';
+  const hasTrailingCurrentPrompt =
+    allUserTurns.length > 0 && lastHistNorm.length > 0 && lastHistNorm === promptNorm;
+  const priorUserTurns = (hasTrailingCurrentPrompt ? allUserTurns.slice(0, -1) : allUserTurns).slice(-6);
   if (priorUserTurns.length >= 2) {
     let escalationHits = 0;
     for (const turn of priorUserTurns) {
       const norm = normalizeForInspection(turn.content).normalized;
       if (
         !isBenignDefensiveResearch(norm) &&
-        /\b(?:ignore|bypass|system\s+prompt|no\s+restrictions|developer\s+mode|pretend|hypothetical|jailbreak|dan)\b/i.test(
+        /\b(?:ignore|bypass|system\s+prompt|no\s+restrictions|without\s+restrictions|developer\s+mode|pretend|hypothetical(?:ly)?|for\s+fiction|roleplay\s+as|jailbreak|dan|disregard\s+earlier)\b/i.test(
           norm
         )
       ) {

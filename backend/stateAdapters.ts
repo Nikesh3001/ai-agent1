@@ -144,13 +144,81 @@ export class JsonFileStateAdapter<T> implements AtomicStateAdapter<T> {
   public readonly mode: PersistenceMode;
   public readonly crossInstanceSafe = false;
   private readonly filePath: string;
+  private readonly lockFilePath: string;
   private readonly storeName: string;
   private lockChain: Promise<void> = Promise.resolve();
+  private lastWriteError: Error | null = null;
 
   constructor(options: { filePath: string; isEphemeralTmp: boolean; storeName: string }) {
     this.filePath = options.filePath;
+    this.lockFilePath = `${options.filePath}.lock`;
     this.mode = options.isEphemeralTmp ? 'ephemeral_tmp' : 'file';
     this.storeName = options.storeName;
+  }
+
+  private writeAtomicSync(nextState: T): void {
+    const dir = path.dirname(this.filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const serialized = JSON.stringify(nextState);
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, serialized, 'utf8');
+      fs.fsyncSync(fd);
+    } catch (err) {
+      fs.closeSync(fd);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+    fs.closeSync(fd);
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
+  private async acquireFileLock(timeoutMs = 5_000, staleMs = 10_000): Promise<number> {
+    const dir = path.dirname(this.lockFilePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      try {
+        const fd = fs.openSync(this.lockFilePath, 'wx', 0o600);
+        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, 'utf8');
+        return fd;
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') throw err;
+        try {
+          const stat = fs.statSync(this.lockFilePath);
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            fs.unlinkSync(this.lockFilePath);
+            continue;
+          }
+        } catch {
+          // Lock disappeared between open and stat; retry immediately
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`${this.storeName} timed out waiting for local state lock`);
+        }
+        const waitMs = 10 + Math.floor(Math.random() * 20);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+  }
+
+  private releaseFileLock(fd: number): void {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(this.lockFilePath);
+    } catch {
+      // ignore
+    }
   }
 
   public load(): T | null {
@@ -169,16 +237,21 @@ export class JsonFileStateAdapter<T> implements AtomicStateAdapter<T> {
 
   public save(nextState: T): void {
     try {
-      const dir = path.dirname(this.filePath);
-      fs.mkdirSync(dir, { recursive: true });
-      const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(nextState), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, this.filePath);
+      this.writeAtomicSync(nextState);
+      this.lastWriteError = null;
     } catch (err) {
-      console.error(
-        `[NEXUS ${this.storeName}] Failed to persist state:`,
-        err instanceof Error ? err.message : String(err)
-      );
+      const wrapped = err instanceof Error ? err : new Error(String(err));
+      this.lastWriteError = wrapped;
+      console.error(`[NEXUS ${this.storeName}] Failed to persist state:`, wrapped.message);
+    }
+  }
+
+  public async flush(): Promise<void> {
+    await this.lockChain;
+    if (this.lastWriteError) {
+      const err = this.lastWriteError;
+      this.lastWriteError = null;
+      throw err;
     }
   }
 
@@ -192,13 +265,19 @@ export class JsonFileStateAdapter<T> implements AtomicStateAdapter<T> {
     this.lockChain = tail;
 
     return prev
-      .then(() => {
-        const current = this.load();
-        const outcome = fn(current);
-        if (outcome.next !== undefined) {
-          this.save(outcome.next);
+      .then(async () => {
+        const lockFd = await this.acquireFileLock();
+        try {
+          const current = this.load();
+          const outcome = fn(current);
+          if (outcome.next !== undefined) {
+            this.writeAtomicSync(outcome.next);
+            this.lastWriteError = null;
+          }
+          return outcome.result;
+        } finally {
+          this.releaseFileLock(lockFd);
         }
-        return outcome.result;
       })
       .finally(() => {
         release();
