@@ -73,3 +73,67 @@ test('compactConversationHistory uses tighter budget for Voice Mode than Researc
   assert.ok(voice.totalCharBudget < research.totalCharBudget);
   assert.ok(voice.recentVerbatimCount < research.recentVerbatimCount);
 });
+
+test('compactConversationHistory retains the most recent prior user attachment for follow-up turns', () => {
+  const messages: CompactableMessage[] = [
+    {
+      role: 'user',
+      content: 'Summarize this invoice.',
+      attachments: [{ name: 'invoice.png', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' }],
+    },
+    { role: 'assistant', content: 'The invoice total is $985.' },
+    { role: 'user', content: 'Who is the vendor listed?' },
+    { role: 'assistant', content: 'The vendor is Acme Corp.' },
+    { role: 'user', content: 'What is the due date on that same invoice?' },
+  ];
+
+  const opts = resolveCompactionOptions('balanced', 'Image Understanding');
+  const res = compactConversationHistory(messages, opts);
+
+  assert.equal(res.messages[0].attachments?.[0]?.dataBase64, 'iVBORw0KGgo=');
+  assert.equal(res.strippedBinaryCount, 0);
+});
+
+test('MIME inference, private-document search guard, and NVIDIA fallback binary notice work accurately', async () => {
+  const {
+    inferMimeTypeFromFilename,
+    isOfficeDocumentMime,
+    isUnsupportedBinaryFile,
+    normalizeMimeType,
+  } = await import('../frontend/utils/security.ts');
+  const { shouldSearchPublicData } = await import('./publicKnowledge.ts');
+  const { buildNvidiaFallbackMessages } = await import('./nvidiaFallback.ts');
+
+  assert.equal(normalizeMimeType('image/jpg'), 'image/jpeg');
+  assert.equal(normalizeMimeType('image/x-png'), 'image/png');
+  assert.equal(normalizeMimeType('audio/mp3'), 'audio/mpeg');
+  assert.equal(normalizeMimeType('application/x-pdf'), 'application/pdf');
+  assert.equal(inferMimeTypeFromFilename('photo.JPG', ''), 'image/jpeg');
+  assert.equal(inferMimeTypeFromFilename('clip.m4a', 'application/octet-stream'), 'audio/mp4');
+  assert.equal(isOfficeDocumentMime('', 'report.docx'), true);
+  assert.equal(isUnsupportedBinaryFile('', 'archive.zip'), true);
+  assert.equal(isUnsupportedBinaryFile('image/png', 'pic.png'), false);
+
+  assert.equal(
+    shouldSearchPublicData('Who is listed as the author of this report?', 'Document Analysis', 'balanced', false, true),
+    false
+  );
+  assert.equal(
+    shouldSearchPublicData('Who is the CEO of Apple?', 'Web Search', 'balanced', false, true),
+    true
+  );
+
+  const nvMsgs = buildNvidiaFallbackMessages(
+    [
+      {
+        role: 'user',
+        content: 'Describe this screenshot',
+        attachments: [{ name: 'screen.png', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' }],
+      },
+    ],
+    'nonce123'
+  );
+  assert.match(nvMsgs[0].content, /cannot be visually inspected/i);
+  assert.match(nvMsgs[0].content, /screen\.png/);
+});
+

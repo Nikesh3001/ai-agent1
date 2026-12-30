@@ -96,7 +96,14 @@ import {
   saveSettings,
   setActiveStorageScope,
 } from './utils/storage';
-import { isAllowedAudioMime, isAllowedRasterImageMime, normalizeMimeType } from './utils/security';
+import {
+  inferMimeTypeFromFilename,
+  isAllowedAudioMime,
+  isAllowedRasterImageMime,
+  isOfficeDocumentMime,
+  isUnsupportedBinaryFile,
+  normalizeMimeType,
+} from './utils/security';
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -120,16 +127,20 @@ function mergeCloudWithLocal<T extends { id: string }>(
 const MAX_BINARY_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB
 
-async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
+async function readFileAsAttachment(
+  file: File,
+  getAuthHeaders?: () => Promise<Record<string, string>>
+): Promise<AttachmentItem> {
   const id = makeId('att');
-  const normMime = normalizeMimeType(file.type);
-  const isPdf = normMime === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  const normMime = inferMimeTypeFromFilename(file.name, file.type);
+  const isPdf = normMime === 'application/pdf';
   const isImage = normMime.startsWith('image/');
   const isAudio = isAllowedAudioMime(normMime);
+  const isOffice = isOfficeDocumentMime(normMime, file.name);
 
   if (isImage && !isAllowedRasterImageMime(normMime)) {
     throw new Error(
-      `"${file.name}" (${normMime}) is blocked for safety. Use PNG, JPEG, WebP, or GIF images.`
+      `"${file.name}" (${normMime}) is not supported directly. Convert or export it as PNG, JPEG, WebP, or GIF.`
     );
   }
 
@@ -140,28 +151,77 @@ async function readFileAsAttachment(file: File): Promise<AttachmentItem> {
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read file'));
+      reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
       reader.readAsDataURL(file);
     });
     const base64 = dataUrl.split(',')[1] || '';
+    const safeDataUrl = isImage && base64 ? `data:${normMime};base64,${base64}` : undefined;
     return {
       id,
       name: file.name,
-      mimeType: isPdf ? 'application/pdf' : normMime,
+      mimeType: normMime,
       size: file.size,
       dataBase64: base64,
-      previewUrl: isImage ? dataUrl : isAudio ? URL.createObjectURL(file) : undefined,
+      previewUrl: isImage ? safeDataUrl : isAudio ? URL.createObjectURL(file) : undefined,
     };
+  }
+
+  if (isOffice) {
+    if (file.size > MAX_BINARY_ATTACHMENT_BYTES) {
+      throw new Error(`"${file.name}" exceeds the 10 MB limit for Office documents.`);
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
+      reader.readAsDataURL(file);
+    });
+    const base64 = dataUrl.split(',')[1] || '';
+    const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
+    const resp = await fetch('/api/extract-document', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({
+        name: file.name,
+        mimeType: normMime,
+        dataBase64: base64,
+      }),
+    });
+    const json = await resp.json().catch(() => ({}));
+    if (!resp.ok || typeof json.textContent !== 'string') {
+      throw new Error(json.error || `Could not extract readable text from "${file.name}".`);
+    }
+    return {
+      id,
+      name: file.name,
+      mimeType: 'text/plain',
+      size: file.size,
+      textContent: json.textContent,
+    };
+  }
+
+  if (isUnsupportedBinaryFile(normMime, file.name)) {
+    throw new Error(
+      `"${file.name}" is an unsupported binary format. Upload PDF, DOCX, XLSX, PPTX, PNG/JPEG/WebP/GIF, audio, or plain text/code files.`
+    );
   }
 
   if (file.size > MAX_TEXT_ATTACHMENT_BYTES) {
     throw new Error(`"${file.name}" exceeds the 2 MB limit for text and code attachments.`);
   }
   const textContent = await file.text();
+  if (textContent.includes('\u0000')) {
+    throw new Error(
+      `"${file.name}" appears to be a binary file. Upload PDF, DOCX, XLSX, PPTX, PNG/JPEG/WebP/GIF, audio, or plain text/code files.`
+    );
+  }
   return {
     id,
     name: file.name,
-    mimeType: file.type || 'text/plain',
+    mimeType: normalizeMimeType(normMime) || 'text/plain',
     size: file.size,
     textContent,
   };
@@ -583,17 +643,27 @@ export default function App() {
       }
 
       const historyWindow = historyMessages.slice(-(toolUsed === 'Voice Mode' ? 10 : 22));
+      // Keep the most recent prior user turn with attachments intact so follow-up questions
+      // ("what's in row 3?", "zoom in on the error") still see the actual image/PDF/file.
+      let lastPriorAttachmentIdx = -1;
+      for (let i = historyWindow.length - 2; i >= 0; i--) {
+        const msg = historyWindow[i];
+        if (msg.role === 'user' && msg.attachments && msg.attachments.some((a) => a.dataBase64 || a.textContent)) {
+          lastPriorAttachmentIdx = i;
+          break;
+        }
+      }
       const payloadMessages = historyWindow.map((m, idx) => {
-        const keepFullAttachment = idx >= historyWindow.length - 2;
+        const keepFullAttachment = idx >= historyWindow.length - 2 || idx === lastPriorAttachmentIdx;
         return {
           role: m.role,
           content: m.content,
           attachments: m.attachments?.map((a) => ({
             name: a.name,
             mimeType: a.mimeType,
-            ...(keepFullAttachment ? { dataBase64: a.dataBase64 } : {}),
+            ...(keepFullAttachment && a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
             ...(a.textContent
-              ? { textContent: keepFullAttachment ? a.textContent : a.textContent.slice(0, 600) }
+              ? { textContent: keepFullAttachment ? a.textContent : a.textContent.slice(0, 1200) }
               : {}),
           })),
         };
@@ -1342,7 +1412,7 @@ export default function App() {
     const incoming = Array.from(files);
     const truncatedCount = Math.max(0, incoming.length - availableSlots);
     const list = incoming.slice(0, availableSlots);
-    const settled = await Promise.allSettled(list.map(readFileAsAttachment));
+    const settled = await Promise.allSettled(list.map((f) => readFileAsAttachment(f, getAuthHeaders)));
     const parsed = settled
       .filter((r): r is PromiseFulfilledResult<AttachmentItem> => r.status === 'fulfilled')
       .map((r) => r.value);
@@ -1377,7 +1447,7 @@ export default function App() {
       return;
     }
     try {
-      const att = await readFileAsAttachment(file);
+      const att = await readFileAsAttachment(file, getAuthHeaders);
       setAttachments((prev) => [...prev, att].slice(0, 6));
     } catch (err) {
       setAttachmentError(err instanceof Error ? err.message : 'Unable to attach audio recording.');
@@ -2220,6 +2290,7 @@ export default function App() {
           const targetAttachment = previewAttachment;
           setActiveView('chat');
           if (targetAttachment && (targetAttachment.dataBase64 || targetAttachment.textContent)) {
+            setAttachments((prev) => prev.filter((a) => a.id !== targetAttachment.id));
             handleSendMessage(prompt, tool, [targetAttachment]);
           } else {
             setComposerValue(prompt);

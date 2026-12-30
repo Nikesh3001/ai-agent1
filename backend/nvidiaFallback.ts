@@ -8,6 +8,7 @@ export interface FallbackSourceAttachment {
   name?: string;
   mimeType?: string;
   textContent?: string;
+  dataBase64?: string;
 }
 
 export interface FallbackSourceMessage {
@@ -169,6 +170,12 @@ export function buildNvidiaFallbackMessages(
             wrapUntrustedData('attached_file', att.textContent.slice(0, 12_000), nonceTag, {
               name: String(att.name || 'attachment.txt').slice(0, 80),
             })
+          );
+        } else if (att?.dataBase64) {
+          const safeName = String(att.name || 'attachment').slice(0, 80);
+          const safeMime = String(att.mimeType || 'binary').slice(0, 60);
+          parts.push(
+            `[System note: Attached binary file "${safeName}" (${safeMime}) cannot be visually inspected because the primary multimodal model was temporarily unavailable and this request fell back to a text-only model. Be transparent with the user and do not guess its contents.]`
           );
         }
       }

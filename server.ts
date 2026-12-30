@@ -43,6 +43,10 @@ import {
   type MediaScreeningResult,
 } from './backend/mediaScreening.ts';
 import {
+  detectOfficeKind,
+  extractTextFromOfficeBuffer,
+} from './backend/officeTextExtractor.ts';
+import {
   createDefaultRateLimitStore,
   InMemoryRateLimitStore,
   type RateLimitStore,
@@ -822,21 +826,27 @@ function resolveThinkingLevel(
   return isComplexPrompt ? 'medium' : 'low';
 }
 
+function getMediaScreeningKey(att: Pick<IncomingAttachment, 'name' | 'mimeType' | 'dataBase64'>): string {
+  const b64 = att.dataBase64 || '';
+  return `${att.name}\0${normalizeMimeType(att.mimeType)}\0${b64.length}\0${b64.slice(0, 48)}\0${b64.slice(-48)}`;
+}
+
 function buildContentBlocks(
   msg: IncomingMessage,
   nonceTag: string,
-  mediaScreenings?: WeakMap<object, MediaScreeningResult>
+  mediaScreenings?: Map<string, MediaScreeningResult>
 ): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
 
   if (msg.attachments && msg.attachments.length > 0) {
     for (const att of msg.attachments) {
-      const screening = mediaScreenings?.get(att);
+      const screening = att.dataBase64 ? mediaScreenings?.get(getMediaScreeningKey(att)) : undefined;
       const screeningMeta = screening
         ? { flagged: screening.flagged, findingLabels: screening.findings.map((f) => f.label) }
         : undefined;
+      const cleanBase64 = att.dataBase64 ? att.dataBase64.replace(/\s+/g, '') : '';
 
-      if (isAllowedRasterImageMime(att.mimeType) && att.dataBase64) {
+      if (isAllowedRasterImageMime(att.mimeType) && cleanBase64) {
         const mime = normalizeMimeType(att.mimeType);
         blocks.push({
           type: 'text',
@@ -845,9 +855,9 @@ function buildContentBlocks(
         blocks.push({
           type: 'image',
           mime_type: mime,
-          data: att.dataBase64,
+          data: cleanBase64,
         });
-      } else if (normalizeMimeType(att.mimeType) === 'application/pdf' && att.dataBase64) {
+      } else if (normalizeMimeType(att.mimeType) === 'application/pdf' && cleanBase64) {
         blocks.push({
           type: 'text',
           text: buildUntrustedMediaEnvelope('pdf_document', att.name, 'application/pdf', nonceTag, screeningMeta),
@@ -855,9 +865,9 @@ function buildContentBlocks(
         blocks.push({
           type: 'document',
           mime_type: 'application/pdf',
-          data: att.dataBase64,
+          data: cleanBase64,
         });
-      } else if (isAllowedAudioMime(att.mimeType) && att.dataBase64) {
+      } else if (isAllowedAudioMime(att.mimeType) && cleanBase64) {
         const mime = normalizeMimeType(att.mimeType);
         blocks.push({
           type: 'text',
@@ -866,7 +876,7 @@ function buildContentBlocks(
         blocks.push({
           type: 'audio',
           mime_type: mime,
-          data: att.dataBase64,
+          data: cleanBase64,
         });
       } else if (att.textContent) {
         blocks.push({
@@ -1843,6 +1853,60 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // --- Safe OOXML Document Text Extraction (.docx, .xlsx, .pptx) ---
+  app.post('/api/extract-document', heavyLimiter, chatJson, (req, res) => {
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const name = typeof rawBody.name === 'string' ? rawBody.name.slice(0, 180) : 'document';
+    const mimeType = typeof rawBody.mimeType === 'string' ? rawBody.mimeType.slice(0, 140) : '';
+    const dataBase64 = typeof rawBody.dataBase64 === 'string' ? rawBody.dataBase64.replace(/\s+/g, '') : '';
+
+    const kind = detectOfficeKind(mimeType, name);
+    if (!kind) {
+      res.status(400).json({ error: 'Only .docx, .xlsx, and .pptx documents are supported here.' });
+      return;
+    }
+    if (!dataBase64 || dataBase64.length > 14_000_000 || !isValidBase64Payload(dataBase64)) {
+      res.status(400).json({ error: 'Invalid or oversized document payload.' });
+      return;
+    }
+
+    let extracted;
+    try {
+      const buf = Buffer.from(dataBase64, 'base64');
+      if (buf.length > 10 * 1024 * 1024) {
+        res.status(413).json({ error: 'Document exceeds the 10 MB upload limit.' });
+        return;
+      }
+      extracted = extractTextFromOfficeBuffer(buf, kind);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to parse the uploaded Office document.',
+      });
+      return;
+    }
+
+    if (!extracted.text.trim()) {
+      res.status(422).json({
+        error: `No readable text was found inside "${name}". If it contains scanned images only, export it as a PDF or PNG and upload that instead.`,
+      });
+      return;
+    }
+
+    // Screen extracted text through the same secret-redaction and prompt-injection pipeline
+    const secCheck = evaluateSecurityRequest({
+      prompt: '',
+      attachments: [{ name, mimeType: mimeType || `application/${kind}`, textContent: extracted.text }],
+    });
+    const safeText = secCheck.sanitizedAttachments[0]?.textContent ?? detectAndRedactSecrets(extracted.text).redactedText;
+
+    res.json({
+      kind: extracted.kind,
+      textContent: safeText,
+      sectionCount: extracted.sectionCount,
+      truncated: extracted.truncated,
+    });
+  });
+
   // --- Primary Chat Route (Full Layered Security Pipeline) ---
   app.post('/api/chat', chatLimiter, aiConcurrencyGuard, chatJson, async (req, res) => {
     const ai = getGeminiClient();
@@ -1916,7 +1980,7 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const mediaScreenings = new WeakMap<object, MediaScreeningResult>();
+    const mediaScreenings = new Map<string, MediaScreeningResult>();
     const mediaFindings: typeof secEval.report.findings = [];
     let mediaShouldBlock = false;
     let mediaRedactions = 0;
@@ -1940,7 +2004,7 @@ export function createApiApp(): express.Express {
             mimeType: nextAtt.mimeType,
             dataBase64: nextAtt.dataBase64,
           });
-          mediaScreenings.set(nextAtt, screened);
+          mediaScreenings.set(getMediaScreeningKey(nextAtt), screened);
           if (screened.shouldBlock) mediaShouldBlock = true;
           if (screened.redactionCount > 0) mediaRedactions += screened.redactionCount;
           if (screened.findings.length > 0) {
@@ -1998,10 +2062,11 @@ export function createApiApp(): express.Express {
 
     const simpleTurn = isSimpleConversationalTurn(safeMessages, activeTool, secEval.report.riskScore);
     const latestText = (safeMessages[safeMessages.length - 1]?.content || '').trim();
+    const hasAnyAttachments = safeMessages.some((m) => Boolean(m.attachments && m.attachments.length > 0));
     const resolvedTeachingMode =
       activeTool === 'AI Teacher' ? detectTeachingMode(latestText, teachingMode) : null;
     const useSearch =
-      shouldSearchPublicData(latestText, activeTool, modelMode, simpleTurn) ||
+      shouldSearchPublicData(latestText, activeTool, modelMode, simpleTurn, hasAnyAttachments) ||
       (activeTool === 'AI Teacher' && shouldTeacherSearchPublicData(latestText, resolvedTeachingMode));
     const allowUrlContext = useSearch && secEval.report.ssrfUrlsFlagged.length === 0;
     const needsMathTool =
@@ -2030,19 +2095,36 @@ export function createApiApp(): express.Express {
     );
     const requiresHydrogenModel =
       !isVoiceTurn &&
-      (hasBinaryAttachments ||
-        useSearch ||
+      (useSearch ||
         activeTool === 'Advanced Reasoning' ||
         activeTool === 'Agent Mode' ||
         modelMode === 'research');
+    const prefersHeliumMultimodal =
+      !isVoiceTurn &&
+      hasBinaryAttachments &&
+      !requiresHydrogenModel &&
+      (modelMode === 'reasoning' ||
+        modelMode === 'coding' ||
+        activeTool === 'Deep Research' ||
+        activeTool === 'Data Analysis');
 
-    const selectedModel = requiresHydrogenModel ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite';
+    // Route standard image/PDF/audio turns to gemini-3.5-flash-lite (~1-3s vs 58-105s on gemini-4-hydrogen)
+    // and deeper reasoning/coding multimodal turns to gemini-helium (~3-5s).
+    const selectedModel = requiresHydrogenModel
+      ? 'gemini-4-hydrogen'
+      : prefersHeliumMultimodal
+      ? 'gemini-helium'
+      : 'gemini-3.5-flash-lite';
     const thinkingLevel = simpleTurn || isVoiceTurn
-      ? ('minimal' as const)
+      ? (selectedModel.startsWith('gemini-4-') ? ('low' as const) : ('minimal' as const))
       : selectedModel === 'gemini-3.5-flash-lite'
       ? modelMode === 'fast'
         ? ('minimal' as const)
         : modelMode === 'reasoning'
+        ? ('medium' as const)
+        : ('low' as const)
+      : selectedModel === 'gemini-helium'
+      ? modelMode === 'reasoning'
         ? ('medium' as const)
         : ('low' as const)
       : resolveThinkingLevel(modelMode, activeTool, safeMessages, simpleTurn);
@@ -2172,7 +2254,7 @@ export function createApiApp(): express.Express {
                 system_instruction: systemInstruction,
                 generation_config: {
                   thinking_level: isVoiceTurn
-                    ? 'minimal'
+                    ? (activeModel.startsWith('gemini-4-') ? 'low' : 'minimal')
                     : activeModel === 'gemini-3.5-flash-lite'
                     ? 'low'
                     : thinkingLevel,
@@ -2187,7 +2269,7 @@ export function createApiApp(): express.Express {
             const canFallbackToLite =
               round === 0 &&
               !usedOpenRecordFallback &&
-              activeModel === 'gemini-4-hydrogen' &&
+              (activeModel === 'gemini-4-hydrogen' || activeModel === 'gemini-helium') &&
               shouldFallbackToLite(roundErr);
             if (!canFallbackToLite) throw roundErr;
             usedOpenRecordFallback = true;
@@ -2446,7 +2528,7 @@ export function createApiApp(): express.Express {
               system_instruction: systemInstruction,
               generation_config: {
                 thinking_level: isVoiceTurn
-                  ? 'minimal'
+                  ? (activeStreamModel.startsWith('gemini-4-') ? 'low' : 'minimal')
                   : activeStreamModel === 'gemini-3.5-flash-lite'
                   ? 'low'
                   : thinkingLevel,
@@ -2462,7 +2544,7 @@ export function createApiApp(): express.Express {
           const canFallbackToLite =
             round === 0 &&
             !streamOpenRecordFallback &&
-            activeStreamModel === 'gemini-4-hydrogen' &&
+            (activeStreamModel === 'gemini-4-hydrogen' || activeStreamModel === 'gemini-helium') &&
             shouldFallbackToLite(streamStartErr);
           if (!canFallbackToLite) throw streamStartErr;
           streamOpenRecordFallback = true;

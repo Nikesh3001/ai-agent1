@@ -39,8 +39,8 @@ const DEFAULT_STANDARD_OPTS: CompactionOptions = {
   maxOlderDigestCount: 8,
   olderTurnMaxChars: 180,
   recentAssistantMaxChars: 2400,
-  keepBinaryAttachmentsCount: 2,
-  totalCharBudget: 14000,
+  keepBinaryAttachmentsCount: 4,
+  totalCharBudget: 18000,
 };
 
 const DEFAULT_VOICE_OPTS: CompactionOptions = {
@@ -48,8 +48,8 @@ const DEFAULT_VOICE_OPTS: CompactionOptions = {
   maxOlderDigestCount: 4,
   olderTurnMaxChars: 120,
   recentAssistantMaxChars: 600,
-  keepBinaryAttachmentsCount: 1,
-  totalCharBudget: 4800,
+  keepBinaryAttachmentsCount: 2,
+  totalCharBudget: 6000,
 };
 
 const DEFAULT_HEAVY_OPTS: CompactionOptions = {
@@ -57,8 +57,8 @@ const DEFAULT_HEAVY_OPTS: CompactionOptions = {
   maxOlderDigestCount: 10,
   olderTurnMaxChars: 220,
   recentAssistantMaxChars: 3600,
-  keepBinaryAttachmentsCount: 2,
-  totalCharBudget: 24000,
+  keepBinaryAttachmentsCount: 6,
+  totalCharBudget: 32000,
 };
 
 export function resolveCompactionOptions(
@@ -162,10 +162,22 @@ export function compactConversationHistory<T extends CompactableMessage>(
   let compactedTurnCount = 0;
   let strippedBinaryCount = 0;
 
+  const recentTextLimit = options.totalCharBudget >= 24000 ? 16000 : 8000;
+  // Always keep the most recent prior user message containing attachments inside the recent window
+  // so follow-up questions ("what's in row 3?", "explain that screenshot") retain full context.
+  let lastPriorUserAttachmentIdx = -1;
+  for (let i = windowSlice.length - 2; i >= recentStartIdx; i--) {
+    const candidate = windowSlice[i];
+    if (candidate.role === 'user' && candidate.attachments && candidate.attachments.length > 0) {
+      lastPriorUserAttachmentIdx = i;
+      break;
+    }
+  }
+
   const processed: T[] = windowSlice.map((msg, idx) => {
     const isLatest = idx === windowSlice.length - 1;
     const isRecent = idx >= recentStartIdx;
-    const allowBinary = idx >= binaryStartIdx;
+    const allowBinary = idx >= binaryStartIdx || idx === lastPriorUserAttachmentIdx;
 
     let nextContent = isLatest ? msg.content : compactWhitespace(msg.content);
     let nextAttachments = msg.attachments;
@@ -177,8 +189,8 @@ export function compactConversationHistory<T extends CompactableMessage>(
         if (allowBinary && isRecent) {
           updatedAtts.push({
             ...att,
-            ...(att.textContent && att.textContent.length > 2400
-              ? { textContent: trimPreserveEnds(att.textContent, 2400) }
+            ...(att.textContent && att.textContent.length > recentTextLimit
+              ? { textContent: trimPreserveEnds(att.textContent, recentTextLimit) }
               : {}),
           });
         } else {

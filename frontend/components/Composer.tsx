@@ -1076,6 +1076,24 @@ export const Composer: React.FC<ComposerProps> = ({
                 }
               }
             }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items;
+              if (!items || items.length === 0) return;
+              const pastedFiles: File[] = [];
+              for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                if (item.kind === 'file') {
+                  const f = item.getAsFile();
+                  if (f) pastedFiles.push(f);
+                }
+              }
+              if (pastedFiles.length > 0 && typeof DataTransfer !== 'undefined') {
+                e.preventDefault();
+                const dt = new DataTransfer();
+                for (const f of pastedFiles) dt.items.add(f);
+                onAddAttachments(dt.files);
+              }
+            }}
             placeholder={
               activeTool === 'AI Teacher'
                 ? teachingMode === 'debug'
@@ -1085,7 +1103,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   : teachingMode === 'quiz'
                   ? 'Tell me a topic to quiz you on, or answer my last question...'
                   : 'What would you like to learn? (e.g., Teach me recursion from scratch)'
-                : 'Ask anything, explore ideas, or create something...'
+                : 'Ask anything, explore ideas, or paste/drop a file or screenshot...'
             }
             className="w-full resize-none bg-transparent border-0 p-0 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-0 font-body text-[16px] leading-[26px]"
           />
@@ -1094,7 +1112,7 @@ export const Composer: React.FC<ComposerProps> = ({
             ref={docFileInputRef}
             type="file"
             multiple
-            accept=".pdf,.txt,.md,.csv,.json,.py,.ts,.tsx,.js,.jsx,.html,.css,.sql,.yaml,.yml"
+            accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.py,.ts,.tsx,.js,.jsx,.mjs,.cjs,.java,.c,.h,.cpp,.cs,.go,.rs,.rb,.php,.html,.css,.sql,.sh,.ini,.toml,.mp3,.wav,.m4a,.ogg,.webm"
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
@@ -1108,7 +1126,7 @@ export const Composer: React.FC<ComposerProps> = ({
             ref={imgFileInputRef}
             type="file"
             multiple
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif"
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {

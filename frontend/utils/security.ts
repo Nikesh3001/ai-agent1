@@ -411,11 +411,122 @@ export const ALLOWED_BINARY_ATTACHMENT_MIMES = new Set([
   'application/pdf',
 ]);
 
+export const ALLOWED_OFFICE_DOCUMENT_MIMES = new Set([
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
+
 export function normalizeMimeType(mime: string): string {
   const norm = (mime || '').split(';')[0].trim().toLowerCase();
+  if (norm === 'image/jpg' || norm === 'image/pjpeg') return 'image/jpeg';
+  if (norm === 'image/x-png') return 'image/png';
   if (norm === 'audio/x-m4a' || norm === 'audio/m4a') return 'audio/mp4';
   if (norm === 'audio/wave' || norm === 'audio/x-wav') return 'audio/wav';
+  if (norm === 'audio/mp3' || norm === 'audio/x-mp3' || norm === 'audio/mpeg3') return 'audio/mpeg';
+  if (norm === 'audio/x-ogg') return 'audio/ogg';
+  if (norm === 'application/x-pdf') return 'application/pdf';
   return norm;
+}
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  webm: 'audio/webm',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+  json: 'application/json',
+  xml: 'application/xml',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  log: 'text/plain',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  cjs: 'text/javascript',
+  jsx: 'text/javascript',
+  ts: 'text/typescript',
+  tsx: 'text/typescript',
+  py: 'text/x-python',
+  java: 'text/x-java-source',
+  c: 'text/x-c',
+  h: 'text/x-c',
+  cpp: 'text/x-c++src',
+  hpp: 'text/x-c++hdr',
+  cs: 'text/x-csharp',
+  go: 'text/x-go',
+  rs: 'text/x-rust',
+  rb: 'text/x-ruby',
+  php: 'text/x-php',
+  sql: 'application/sql',
+  sh: 'text/x-shellscript',
+  bash: 'text/x-shellscript',
+  ini: 'text/plain',
+  toml: 'text/plain',
+  env: 'text/plain',
+  svg: 'image/svg+xml',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  bmp: 'image/bmp',
+  tiff: 'image/tiff',
+  tif: 'image/tiff',
+};
+
+const UNSUPPORTED_BINARY_EXTENSIONS = new Set([
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz',
+  'exe', 'dll', 'so', 'dylib', 'bin', 'dmg', 'iso', 'apk', 'msi',
+  'doc', 'xls', 'ppt', 'odt', 'ods', 'odp', 'rtf', 'pages', 'numbers', 'key',
+  'mov', 'avi', 'mkv', 'wmv', 'flv', 'flac', 'aac', 'wma',
+  'sqlite', 'db', 'wasm', 'class', 'pyc', 'o', 'a',
+  'ttf', 'otf', 'woff', 'woff2', 'eot', 'ico', 'psd', 'ai', 'sketch', 'fig',
+]);
+
+export function getFileExtension(filename: string): string {
+  const base = (filename || '').split(/[\\/]/).pop() || '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return '';
+  return base.slice(dot + 1).toLowerCase();
+}
+
+export function inferMimeTypeFromFilename(filename: string, rawMime?: string): string {
+  const norm = normalizeMimeType(rawMime || '');
+  if (norm && norm !== 'application/octet-stream') return norm;
+  const ext = getFileExtension(filename);
+  return EXTENSION_MIME_MAP[ext] || norm || 'text/plain';
+}
+
+export function isOfficeDocumentMime(mime: string, filename?: string): boolean {
+  const norm = normalizeMimeType(mime);
+  if (ALLOWED_OFFICE_DOCUMENT_MIMES.has(norm)) return true;
+  if (!filename) return false;
+  const ext = getFileExtension(filename);
+  return ext === 'docx' || ext === 'xlsx' || ext === 'pptx';
+}
+
+export function isUnsupportedBinaryFile(mime: string, filename?: string): boolean {
+  const norm = normalizeMimeType(mime);
+  if (isAllowedBinaryMime(norm) || isOfficeDocumentMime(norm, filename)) return false;
+  if (norm.startsWith('video/') || norm.startsWith('font/')) return true;
+  const ext = getFileExtension(filename || '');
+  return UNSUPPORTED_BINARY_EXTENSIONS.has(ext);
 }
 
 export function isAllowedRasterImageMime(mime: string): boolean {

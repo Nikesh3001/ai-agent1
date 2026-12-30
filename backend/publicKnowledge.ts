@@ -110,7 +110,8 @@ export function shouldSearchPublicData(
   latestUserText: string,
   activeTool: string | null | undefined,
   modelMode: string | undefined,
-  simpleTurn: boolean
+  simpleTurn: boolean,
+  hasAttachments = false
 ): boolean {
   if (simpleTurn) return false;
   if (
@@ -132,6 +133,17 @@ export function shouldSearchPublicData(
     return false;
   }
 
+  // When analyzing private attachments or images, only search the web if the user explicitly asks to search/verify online or pastes a URL
+  const explicitOnlineForAttachmentRe =
+    /\b(search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?|news)|look\s*up|google\s+\S+|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|verify\s+(?:with|from|online)\s*(?:sources)?|https?:\/\/[^\s]+)/i;
+  if (
+    hasAttachments ||
+    activeTool === 'Image Understanding' ||
+    activeTool === 'Document Analysis'
+  ) {
+    return explicitOnlineForAttachmentRe.test(text);
+  }
+
   const explicitPublicSearchRe =
     /\b(public(?:ly)?\s+(?:available\s+)?(?:data|records?|filings?|documents?|info(?:rmation)?|databases?|registry|registries|sources?|resources?)|open[- ]source\s+(?:models?|datasets?|repos?|repositories|projects?|tools?|packages?|libraries|data)|hugging\s*face|arxiv|github\s+repo|npm\s+package|search\s+(?:the\s+)?(?:web|online|internet|sources?|public|records?|papers?|filings?|news)|look\s*up|google\s+\S+|multiple\s+sources|various\s+sources|cross[- ]?check|verify\s+(?:with|from)\s+sources|cite\s+sources|with\s+citations|from\s+(?:different|multiple|various|official)\s+sources|official\s+(?:records?|filings?|documents?|statistics|stats|reports?)|government\s+(?:data|records?|reports?|regulations?|rules?)|federal\s+register|sec\s+(?:filing|filings|edgar)|10-[kq]\b|8-k\b|def\s*14a|court\s+(?:record|records|case|filing)|patent\s+(?:record|records|filing)|open\s+data|dataset|datasets|census|statistics|stats\s+for|research\s+papers?|scientific\s+papers?|academic\s+papers?|peer[- ]reviewed|doi\b|journal\s+article|wikipedia|wikidata|latest\s+(?:news|data|report|study|research|version|release|law|policy|regulation|update|info|models?|on\b)|news\s+(?:about|on|for)\b|current\s+(?:status|population|gdp|rate|price|law|policy|ceo|president|leader|version|events?)|recent\s+(?:study|studies|report|reports|news|filing|filings|rulings?|laws?|regulations?|papers?|events?|developments?|releases?|models?)|who\s+(?:is|was)\s+(?:the\s+)?(?:current|latest|\S+)|what\s+happened\s+(?:in|with|to)\b|check\s+(?:public\s+)?records?\b|as\s+of\s+20\d{2}|in\s+202[4-9]|https?:\/\/[^\s]+)/i;
 
@@ -139,12 +151,8 @@ export function shouldSearchPublicData(
     return true;
   }
 
-  // Avoid triggering public search for pure creative writing, coding-only edits, or image generation
-  if (
-    activeTool === 'Image Generation' ||
-    activeTool === 'Image Understanding' ||
-    modelMode === 'creative'
-  ) {
+  // Avoid triggering public search for pure creative writing or image generation
+  if (activeTool === 'Image Generation' || modelMode === 'creative') {
     return false;
   }
 
