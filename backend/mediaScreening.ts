@@ -212,18 +212,34 @@ export function extractTextFromBinaryAttachment(
   const normMime = (mimeType || '').split(';')[0].trim().toLowerCase();
   if (!base64Data || typeof base64Data !== 'string') return '';
 
-  // Bound raw decode size to 6 MB of binary bytes for fast synchronous screening
-  const boundedB64 = base64Data.slice(0, 8_000_000);
+  // Bound raw decode size to ~6 MB of binary bytes for fast synchronous screening.
+  // For large PDFs (> 6 MB), inspect BOTH the leading ~4 MB and trailing ~2 MB so
+  // trailer /Info metadata, incremental updates, and late-page injections are caught.
+  const MAX_SCREEN_B64 = 8_000_000;
   let buf: Buffer;
+  let tailBuf: Buffer | null = null;
   try {
-    buf = Buffer.from(boundedB64, 'base64');
+    if (normMime === 'application/pdf' && base64Data.length > MAX_SCREEN_B64) {
+      const headLen = 5_333_332; // ~4 MB aligned to 4 chars
+      const tailLen = 2_666_664; // ~2 MB aligned to 4 chars
+      const tailStart = base64Data.length - tailLen;
+      const alignedTailStart = tailStart + ((4 - (tailStart % 4)) % 4);
+      buf = Buffer.from(base64Data.slice(0, headLen), 'base64');
+      tailBuf = Buffer.from(base64Data.slice(alignedTailStart), 'base64');
+    } else {
+      buf = Buffer.from(base64Data.slice(0, MAX_SCREEN_B64), 'base64');
+    }
   } catch {
     return '';
   }
-  if (buf.length === 0) return '';
+  if (buf.length === 0 && (!tailBuf || tailBuf.length === 0)) return '';
 
   if (normMime === 'application/pdf') {
-    return extractPdfContent(buf);
+    const headText = extractPdfContent(buf);
+    if (!tailBuf || tailBuf.length === 0) return headText;
+    const tailText = extractPdfContent(tailBuf);
+    if (!tailText) return headText;
+    return [headText, tailText].filter(Boolean).join('\n').slice(0, MAX_EXTRACTED_TEXT_CHARS);
   }
   if (normMime === 'image/png') {
     return extractPngMetadata(buf);

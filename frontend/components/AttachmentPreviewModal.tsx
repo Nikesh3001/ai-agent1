@@ -16,16 +16,18 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
   const [question, setQuestion] = useState('');
 
   const pdfBlobUrl = useMemo(() => {
-    if (!attachment || attachment.mimeType !== 'application/pdf' || !attachment.dataBase64) {
+    if (!attachment || attachment.mimeType !== 'application/pdf') {
       return null;
     }
+    if (attachment.previewUrl) return attachment.previewUrl;
+    if (!attachment.dataBase64) return null;
     try {
       const byteChars = atob(attachment.dataBase64);
-      const byteNumbers = new Array(byteChars.length);
+      const byteNumbers = new Uint8Array(byteChars.length);
       for (let i = 0; i < byteChars.length; i++) {
         byteNumbers[i] = byteChars.charCodeAt(i);
       }
-      const blob = new Blob([new Uint8Array(byteNumbers)], { type: 'application/pdf' });
+      const blob = new Blob([byteNumbers], { type: 'application/pdf' });
       return URL.createObjectURL(blob);
     } catch {
       return null;
@@ -53,9 +55,11 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
 
   useEffect(() => {
     return () => {
-      if (pdfBlobUrl) URL.revokeObjectURL(pdfBlobUrl);
+      if (pdfBlobUrl && pdfBlobUrl !== attachment?.previewUrl) {
+        URL.revokeObjectURL(pdfBlobUrl);
+      }
     };
-  }, [pdfBlobUrl]);
+  }, [pdfBlobUrl, attachment?.previewUrl]);
 
   useEffect(() => {
     return () => {

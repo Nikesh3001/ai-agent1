@@ -38,6 +38,12 @@ export interface AttachmentItem {
   dataBase64?: string;
   textContent?: string;
   previewUrl?: string;
+  /** In-memory only: avoids blocking chatbox attach with eager 50 MB base64 encoding. */
+  rawFile?: File;
+  /** In-memory only: true while local document text extraction finishes. */
+  isProcessing?: boolean;
+  /** In-memory only: actor-scoped server handle for reusing uploaded large PDFs on follow-up turns. */
+  serverFileRef?: string;
 }
 
 export type CitationSourceType =

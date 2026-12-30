@@ -263,6 +263,7 @@ interface IncomingAttachment {
   name: string;
   mimeType: string;
   dataBase64?: string;
+  fileRef?: string;
   textContent?: string;
 }
 
@@ -365,28 +366,42 @@ function sanitizeIncomingMessages(
         const rawMime =
           typeof a.mimeType === 'string' ? a.mimeType.slice(0, 120) : 'text/plain';
         const mimeType = normalizeMimeType(rawMime) || 'text/plain';
-        const dataBase64 =
-          typeof a.dataBase64 === 'string' ? a.dataBase64.slice(0, 14_000_000) : undefined;
+        const MAX_PDF_BASE64_CHARS = 72_000_000; // ~50 MB raw PDF (50 * 1024 * 1024 * 4 / 3 ≈ 69.9M)
+        const MAX_NON_PDF_BASE64_CHARS = 14_000_000; // ~10 MB raw image/audio
+        const MAX_TOTAL_BASE64_CHARS = 80_000_000;
+        const rawBase64 = typeof a.dataBase64 === 'string' ? a.dataBase64 : undefined;
         const textContent =
           typeof a.textContent === 'string' ? a.textContent.slice(0, 100_000) : undefined;
-        if (dataBase64) {
+        let dataBase64: string | undefined;
+        if (rawBase64) {
           if (m.role === 'assistant') {
             return {
               ok: false,
               error: 'Binary attachments are not permitted on assistant history messages.',
             };
           }
-          totalBase64Chars += dataBase64.length;
-          if (totalBase64Chars > 20_000_000) {
-            return {
-              ok: false,
-              error: 'Total binary attachment size exceeds the request limit.',
-            };
-          }
           if (!isAllowedBinaryMime(mimeType)) {
             return {
               ok: false,
               error: `Unsupported binary attachment MIME type "${mimeType}". Allowed: PNG, JPEG, WebP, GIF, PDF, WebM/MP4/OGG/WAV/MP3 audio.`,
+            };
+          }
+          const isPdf = mimeType === 'application/pdf';
+          const perFileLimit = isPdf ? MAX_PDF_BASE64_CHARS : MAX_NON_PDF_BASE64_CHARS;
+          if (rawBase64.length > perFileLimit) {
+            return {
+              ok: false,
+              error: isPdf
+                ? `PDF "${name}" exceeds the 50 MB upload limit.`
+                : `Attachment "${name}" exceeds the 10 MB upload limit.`,
+            };
+          }
+          dataBase64 = rawBase64;
+          totalBase64Chars += dataBase64.length;
+          if (totalBase64Chars > MAX_TOTAL_BASE64_CHARS) {
+            return {
+              ok: false,
+              error: 'Total binary attachment size exceeds the request limit.',
             };
           }
           if (!isValidBase64Payload(dataBase64) || !verifyBinaryMagicBytes(mimeType, dataBase64)) {
@@ -396,7 +411,24 @@ function sanitizeIncomingMessages(
             };
           }
         }
-        attachments.push({ name, mimeType, dataBase64, textContent });
+        const rawFileRef = typeof a.fileRef === 'string' ? a.fileRef.trim() : undefined;
+        let fileRef: string | undefined;
+        if (rawFileRef && !rawBase64) {
+          if (m.role === 'assistant') {
+            return {
+              ok: false,
+              error: 'Binary attachments are not permitted on assistant history messages.',
+            };
+          }
+          if (!VALID_FILE_REF_RE.test(rawFileRef)) {
+            return {
+              ok: false,
+              error: `Invalid attachment reference for "${name}".`,
+            };
+          }
+          fileRef = rawFileRef;
+        }
+        attachments.push({ name, mimeType, dataBase64, fileRef, textContent });
       }
     }
 
@@ -826,7 +858,10 @@ function resolveThinkingLevel(
   return isComplexPrompt ? 'medium' : 'low';
 }
 
-function getMediaScreeningKey(att: Pick<IncomingAttachment, 'name' | 'mimeType' | 'dataBase64'>): string {
+const VALID_FILE_REF_RE = /^nxr_[A-Za-z0-9_-]{16,64}$/;
+
+function getMediaScreeningKey(att: Pick<IncomingAttachment, 'name' | 'mimeType' | 'dataBase64' | 'fileRef'>): string {
+  if (att.fileRef) return `ref:${att.fileRef}`;
   const b64 = att.dataBase64 || '';
   return `${att.name}\0${normalizeMimeType(att.mimeType)}\0${b64.length}\0${b64.slice(0, 48)}\0${b64.slice(-48)}`;
 }
@@ -834,17 +869,38 @@ function getMediaScreeningKey(att: Pick<IncomingAttachment, 'name' | 'mimeType' 
 function buildContentBlocks(
   msg: IncomingMessage,
   nonceTag: string,
-  mediaScreenings?: Map<string, MediaScreeningResult>
+  mediaScreenings?: Map<string, MediaScreeningResult>,
+  resolvedFileRefs?: Map<string, { uri: string; mimeType: string }>
 ): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
 
   if (msg.attachments && msg.attachments.length > 0) {
     for (const att of msg.attachments) {
-      const screening = att.dataBase64 ? mediaScreenings?.get(getMediaScreeningKey(att)) : undefined;
+      const screening = (att.dataBase64 || att.fileRef)
+        ? mediaScreenings?.get(getMediaScreeningKey(att))
+        : undefined;
       const screeningMeta = screening
         ? { flagged: screening.flagged, findingLabels: screening.findings.map((f) => f.label) }
         : undefined;
-      const cleanBase64 = att.dataBase64 ? att.dataBase64.replace(/\s+/g, '') : '';
+      const cleanBase64 = att.dataBase64
+        ? (/\s/.test(att.dataBase64) ? att.dataBase64.replace(/\s+/g, '') : att.dataBase64)
+        : '';
+
+      if (!cleanBase64 && att.fileRef) {
+        const refEntry = resolvedFileRefs?.get(att.fileRef);
+        if (refEntry) {
+          blocks.push({
+            type: 'text',
+            text: buildUntrustedMediaEnvelope('pdf_document', att.name, refEntry.mimeType, nonceTag, screeningMeta),
+          });
+          blocks.push({
+            type: 'document',
+            mime_type: refEntry.mimeType,
+            uri: refEntry.uri,
+          });
+          continue;
+        }
+      }
 
       if (isAllowedRasterImageMime(att.mimeType) && cleanBase64) {
         const mime = normalizeMimeType(att.mimeType);
@@ -897,6 +953,160 @@ function buildContentBlocks(
   }
 
   return blocks;
+}
+
+interface CachedGeminiFileEntry {
+  fileRef: string;
+  actorId: string;
+  digest: string;
+  uri: string;
+  mimeType: string;
+  name: string;
+  expiresAt: number;
+  screening?: MediaScreeningResult;
+}
+
+const INLINE_PDF_BASE64_THRESHOLD = 16_000_000; // ~12 MB raw PDF; larger PDFs upload via Gemini Files API
+const GEMINI_FILE_CACHE_MAX = 24;
+const GEMINI_FILE_CACHE_TTL_MS = 30 * 60_000;
+const geminiUploadedFileCache = new Map<string, CachedGeminiFileEntry>();
+const geminiFileRefMap = new Map<string, CachedGeminiFileEntry>();
+
+function pruneGeminiFileCache(): void {
+  const now = Date.now();
+  for (const [k, v] of geminiUploadedFileCache.entries()) {
+    if (v.expiresAt <= now) {
+      geminiUploadedFileCache.delete(k);
+      geminiFileRefMap.delete(v.fileRef);
+    }
+  }
+  while (geminiUploadedFileCache.size > GEMINI_FILE_CACHE_MAX) {
+    const oldestKey = geminiUploadedFileCache.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = geminiUploadedFileCache.get(oldestKey);
+    geminiUploadedFileCache.delete(oldestKey);
+    if (evicted) geminiFileRefMap.delete(evicted.fileRef);
+  }
+}
+
+function getCachedFileByRef(actorId: string, fileRef: string): CachedGeminiFileEntry | null {
+  pruneGeminiFileCache();
+  const entry = geminiFileRefMap.get(fileRef);
+  if (!entry) return null;
+  if (entry.actorId !== actorId || entry.expiresAt <= Date.now()) {
+    return null;
+  }
+  return entry;
+}
+
+function generateFileRef(): string {
+  return `nxr_${crypto.randomBytes(18).toString('base64url')}`;
+}
+
+async function resolveLargePdfBlocksViaFilesApi(
+  ai: GoogleGenAI,
+  actorId: string,
+  history: Array<{ type: 'user_input' | 'model_output'; content: Array<Record<string, unknown>> }>,
+  modelMessages: IncomingMessage[],
+  mediaScreenings: Map<string, MediaScreeningResult>
+): Promise<{ usedLargePdf: boolean; issuedRefs: Array<{ name: string; sizeHint: number; fileRef: string; expiresAt: number }> }> {
+  let usedLargePdf = false;
+  const issuedRefs: Array<{ name: string; sizeHint: number; fileRef: string; expiresAt: number }> = [];
+
+  for (let tIdx = 0; tIdx < history.length; tIdx++) {
+    const turn = history[tIdx];
+    if (turn.type !== 'user_input') continue;
+    const msgAtts = modelMessages[tIdx]?.attachments || [];
+
+    for (let i = 0; i < turn.content.length; i++) {
+      const block = turn.content[i];
+      if (block.type !== 'document' || block.mime_type !== 'application/pdf') {
+        continue;
+      }
+      if (typeof block.uri === 'string' && block.uri) {
+        usedLargePdf = true;
+        continue;
+      }
+      if (typeof block.data !== 'string' || block.data.length <= INLINE_PDF_BASE64_THRESHOLD) {
+        continue;
+      }
+      usedLargePdf = true;
+      const b64 = block.data;
+      const buf = Buffer.from(b64, 'base64');
+      const digest = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
+      const cacheKey = `${actorId}:${digest}`;
+      pruneGeminiFileCache();
+      const matchedAtt = msgAtts.find(
+        (a) => a.dataBase64 && a.dataBase64.length === b64.length && a.dataBase64.slice(0, 32) === b64.slice(0, 32)
+      );
+      const screening = matchedAtt ? mediaScreenings.get(getMediaScreeningKey(matchedAtt)) : undefined;
+
+      const cached = geminiUploadedFileCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        turn.content[i] = {
+          type: 'document',
+          mime_type: cached.mimeType,
+          uri: cached.uri,
+        };
+        issuedRefs.push({
+          name: matchedAtt?.name || cached.name,
+          sizeHint: b64.length,
+          fileRef: cached.fileRef,
+          expiresAt: cached.expiresAt,
+        });
+        continue;
+      }
+
+      const uploaded = await withTimeout(
+        ai.files.upload({
+          file: new Blob([buf], { type: 'application/pdf' }),
+          config: { mimeType: 'application/pdf', displayName: `nexus-pdf-${digest.slice(0, 8)}.pdf` },
+        }),
+        90_000,
+        'Large PDF upload'
+      );
+
+      let activeFile = uploaded;
+      let attempts = 0;
+      while (activeFile.state === 'PROCESSING' && activeFile.name && attempts < 20) {
+        attempts += 1;
+        await new Promise((r) => setTimeout(r, 1500));
+        activeFile = await ai.files.get({ name: activeFile.name });
+      }
+      if (activeFile.state === 'FAILED' || !activeFile.uri) {
+        throw Object.assign(new Error('Gemini could not process the uploaded PDF file.'), {
+          status: 422,
+          code: 'PDF_PROCESSING_FAILED',
+        });
+      }
+
+      const fileRef = generateFileRef();
+      const entry: CachedGeminiFileEntry = {
+        fileRef,
+        actorId,
+        digest,
+        uri: activeFile.uri,
+        mimeType: 'application/pdf',
+        name: matchedAtt?.name || `nexus-pdf-${digest.slice(0, 8)}.pdf`,
+        expiresAt: Date.now() + GEMINI_FILE_CACHE_TTL_MS,
+        screening,
+      };
+      geminiUploadedFileCache.set(cacheKey, entry);
+      geminiFileRefMap.set(fileRef, entry);
+      issuedRefs.push({
+        name: entry.name,
+        sizeHint: b64.length,
+        fileRef: entry.fileRef,
+        expiresAt: entry.expiresAt,
+      });
+      turn.content[i] = {
+        type: 'document',
+        mime_type: 'application/pdf',
+        uri: activeFile.uri,
+      };
+    }
+  }
+  return { usedLargePdf, issuedRefs };
 }
 
 function formatGeminiError(err: unknown): { status: number; message: string; code?: string } {
@@ -1154,10 +1364,10 @@ export function createApiApp(): express.Express {
     next();
   });
 
-  // Per-route body size limits (avoid applying 25MB parser to lightweight endpoints)
+  // Per-route body size limits (80MB chatJson supports up to 50MB PDF/Office base64; lightweight routes stay tiny)
   const tinyJson = express.json({ limit: '64kb' });
   const mediumJson = express.json({ limit: '1mb' });
-  const chatJson = express.json({ limit: '25mb' });
+  const chatJson = express.json({ limit: '80mb' });
 
   const rateLimitStore = createDefaultRateLimitStore();
   const calcLimiter = createRateLimiter(30, 60_000, rateLimitStore);
@@ -1858,23 +2068,24 @@ export function createApiApp(): express.Express {
     const rawBody = (req.body || {}) as Record<string, unknown>;
     const name = typeof rawBody.name === 'string' ? rawBody.name.slice(0, 180) : 'document';
     const mimeType = typeof rawBody.mimeType === 'string' ? rawBody.mimeType.slice(0, 140) : '';
-    const dataBase64 = typeof rawBody.dataBase64 === 'string' ? rawBody.dataBase64.replace(/\s+/g, '') : '';
+    const rawBase64 = typeof rawBody.dataBase64 === 'string' ? rawBody.dataBase64 : '';
+    const dataBase64 = /\s/.test(rawBase64) ? rawBase64.replace(/\s+/g, '') : rawBase64;
 
     const kind = detectOfficeKind(mimeType, name);
     if (!kind) {
       res.status(400).json({ error: 'Only .docx, .xlsx, and .pptx documents are supported here.' });
       return;
     }
-    if (!dataBase64 || dataBase64.length > 14_000_000 || !isValidBase64Payload(dataBase64)) {
-      res.status(400).json({ error: 'Invalid or oversized document payload.' });
+    if (!dataBase64 || dataBase64.length > 72_000_000 || !isValidBase64Payload(dataBase64)) {
+      res.status(400).json({ error: 'Invalid or oversized document payload (maximum 50 MB).' });
       return;
     }
 
     let extracted;
     try {
       const buf = Buffer.from(dataBase64, 'base64');
-      if (buf.length > 10 * 1024 * 1024) {
-        res.status(413).json({ error: 'Document exceeds the 10 MB upload limit.' });
+      if (buf.length > 50 * 1024 * 1024) {
+        res.status(413).json({ error: 'Document exceeds the 50 MB upload limit.' });
         return;
       }
       extracted = extractTextFromOfficeBuffer(buf, kind);
@@ -1980,7 +2191,10 @@ export function createApiApp(): express.Express {
       return;
     }
 
+    const actorId = resolveTokenActorId(req);
     const mediaScreenings = new Map<string, MediaScreeningResult>();
+    const resolvedFileRefs = new Map<string, { uri: string; mimeType: string }>();
+    const expiredFileRefs: string[] = [];
     const mediaFindings: typeof secEval.report.findings = [];
     let mediaShouldBlock = false;
     let mediaRedactions = 0;
@@ -2010,6 +2224,20 @@ export function createApiApp(): express.Express {
           if (screened.findings.length > 0) {
             mediaFindings.push(...screened.findings.slice(0, 4));
           }
+        } else if (nextAtt.fileRef) {
+          const cached = getCachedFileByRef(actorId, nextAtt.fileRef);
+          if (!cached) {
+            expiredFileRefs.push(nextAtt.fileRef);
+          } else {
+            resolvedFileRefs.set(nextAtt.fileRef, { uri: cached.uri, mimeType: cached.mimeType });
+            if (cached.screening) {
+              mediaScreenings.set(getMediaScreeningKey(nextAtt), cached.screening);
+              if (cached.screening.shouldBlock) mediaShouldBlock = true;
+              if (cached.screening.findings.length > 0) {
+                mediaFindings.push(...cached.screening.findings.slice(0, 4));
+              }
+            }
+          }
         }
         return nextAtt;
       });
@@ -2026,6 +2254,15 @@ export function createApiApp(): express.Express {
         attachments: sanitizedAtts,
       };
     });
+
+    if (expiredFileRefs.length > 0) {
+      res.status(410).json({
+        error: 'Cached document reference expired. Please resend the attachment.',
+        code: 'FILE_REF_EXPIRED',
+        expiredFileRefs,
+      });
+      return;
+    }
 
     if (mediaFindings.length > 0) {
       secEval.report.findings = [...secEval.report.findings, ...mediaFindings].slice(0, 12);
@@ -2091,7 +2328,7 @@ export function createApiApp(): express.Express {
     }
 
     const hasBinaryAttachments = safeMessages.some((m) =>
-      m.attachments?.some((a) => Boolean(a.dataBase64))
+      m.attachments?.some((a) => Boolean(a.dataBase64 || a.fileRef))
     );
     const requiresHydrogenModel =
       !isVoiceTurn &&
@@ -2129,7 +2366,6 @@ export function createApiApp(): express.Express {
         : ('low' as const)
       : resolveThinkingLevel(modelMode, activeTool, safeMessages, simpleTurn);
 
-    const actorId = resolveTokenActorId(req);
     const requestId = resolveRequestId(req, rawBody);
     const conversationId = resolveConversationId(rawBody);
     const compaction = compactConversationHistory(
@@ -2139,7 +2375,7 @@ export function createApiApp(): express.Express {
     const modelMessages: IncomingMessage[] = compaction.messages;
 
     const binaryAttachmentCount = modelMessages.reduce(
-      (sum, m) => sum + (m.attachments?.filter((a) => Boolean(a.dataBase64)).length || 0),
+      (sum, m) => sum + (m.attachments?.filter((a) => Boolean(a.dataBase64 || a.fileRef)).length || 0),
       0
     );
     const preReserveInputText = collectMessageInputText(modelMessages, [
@@ -2218,8 +2454,41 @@ export function createApiApp(): express.Express {
 
     const structuredHistory = modelMessages.map((m) => ({
       type: m.role === 'user' ? ('user_input' as const) : ('model_output' as const),
-      content: buildContentBlocks(m, secEval.nonceTag, mediaScreenings),
+      content: buildContentBlocks(m, secEval.nonceTag, mediaScreenings, resolvedFileRefs),
     }));
+
+    let hasLargePdf = false;
+    let issuedAttachmentRefs: Array<{ name: string; sizeHint: number; fileRef: string; expiresAt: number }> = [];
+    if (ai) {
+      try {
+        const resolved = await resolveLargePdfBlocksViaFilesApi(
+          ai,
+          actorId,
+          structuredHistory,
+          modelMessages,
+          mediaScreenings
+        );
+        hasLargePdf = resolved.usedLargePdf;
+        issuedAttachmentRefs = resolved.issuedRefs;
+      } catch (uploadErr) {
+        const formatted = formatGeminiError(uploadErr);
+        const released = await tokenManager.release({
+          userId: actorId,
+          requestId,
+          conversationId,
+          endpoint: 'chat',
+          model: selectedModel,
+          errorReason: formatted.code || 'LARGE_PDF_UPLOAD_FAILED',
+        });
+        res.status(formatted.status).json({
+          error: formatted.message,
+          code: formatted.code,
+          usage: released.snapshot,
+        });
+        return;
+      }
+    }
+    const generationTimeoutMs = isVoiceTurn ? 20_000 : hasLargePdf ? 90_000 : 45_000;
 
     const initialInput =
       modelMessages.length === 1 &&
@@ -2262,7 +2531,7 @@ export function createApiApp(): express.Express {
                 ...(tools.length > 0 && !usedOpenRecordFallback ? { tools: tools as any } : {}),
                 store: false,
               }),
-              isVoiceTurn ? 20_000 : 45_000,
+              generationTimeoutMs,
               'Chat generation'
             );
           } catch (roundErr) {
@@ -2294,7 +2563,7 @@ export function createApiApp(): express.Express {
                 ...(needsMathTool ? { tools: [MATH_FUNCTION_TOOL] as any } : {}),
                 store: false,
               }),
-              45_000,
+              generationTimeoutMs,
               'Chat generation (fallback)'
             );
           }
@@ -2365,6 +2634,7 @@ export function createApiApp(): express.Express {
           },
           usage: settled.snapshot,
           usageTransaction: settled.transaction,
+          ...(issuedAttachmentRefs.length > 0 ? { attachmentRefs: issuedAttachmentRefs } : {}),
         });
       } catch (err) {
         if (shouldUseNvidiaFallback(err)) {
@@ -2455,6 +2725,9 @@ export function createApiApp(): express.Express {
 
     // Emit input security report upfront so the UI can display trust/redaction metadata immediately
     sendEvent('security', { report: secEval.report });
+    if (issuedAttachmentRefs.length > 0) {
+      sendEvent('attachment_refs', { refs: issuedAttachmentRefs });
+    }
 
     let fullStreamedText = '';
     let outputFindings: ReturnType<typeof validateAndSanitizeOutput>['findings'] = [];
@@ -2529,15 +2802,13 @@ export function createApiApp(): express.Express {
               generation_config: {
                 thinking_level: isVoiceTurn
                   ? (activeStreamModel.startsWith('gemini-4-') ? 'low' : 'minimal')
-                  : activeStreamModel === 'gemini-3.5-flash-lite'
-                  ? 'low'
                   : thinkingLevel,
               },
               ...(tools.length > 0 && !streamOpenRecordFallback ? { tools: tools as any } : {}),
               stream: true,
               store: false,
             }),
-            isVoiceTurn ? 20_000 : 45_000,
+            generationTimeoutMs,
             'Streaming generation'
           );
         } catch (streamStartErr) {
@@ -2577,7 +2848,7 @@ export function createApiApp(): express.Express {
               stream: true,
               store: false,
             }),
-            45_000,
+            generationTimeoutMs,
             'Streaming generation (fallback)'
           );
         }

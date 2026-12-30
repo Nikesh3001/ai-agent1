@@ -147,3 +147,88 @@ test('extractTextFromOfficeBuffer rejects non-ZIP buffers cleanly', () => {
     /valid Office ZIP/i
   );
 });
+
+test('extractOfficeTextLocally extracts text from a 25 MB media-heavy PPTX in under 250 ms via Blob.slice()', async () => {
+  const { extractOfficeTextLocally } = await import('../frontend/utils/clientOfficeExtractor.ts');
+  const bigDummyMedia = Buffer.alloc(25 * 1024 * 1024, 0x41);
+  const name1 = Buffer.from('ppt/media/image1.bin', 'utf8');
+  const name2 = Buffer.from('ppt/slides/slide1.xml', 'utf8');
+  const slideRaw = Buffer.from(
+    '<p:sld><a:p><a:r><a:t>AI Unit 1: Fast Local Extraction</a:t></a:r></a:p></p:sld>',
+    'utf8'
+  );
+  const slideDeflated = zlib.deflateRawSync(slideRaw);
+
+  const lfh1 = Buffer.alloc(30);
+  lfh1.writeUInt32LE(0x04034b50, 0);
+  lfh1.writeUInt16LE(20, 4);
+  lfh1.writeUInt16LE(0, 8);
+  lfh1.writeUInt32LE(crc32(bigDummyMedia), 14);
+  lfh1.writeUInt32LE(bigDummyMedia.length, 18);
+  lfh1.writeUInt32LE(bigDummyMedia.length, 22);
+  lfh1.writeUInt16LE(name1.length, 26);
+
+  const lfh2 = Buffer.alloc(30);
+  lfh2.writeUInt32LE(0x04034b50, 0);
+  lfh2.writeUInt16LE(20, 4);
+  lfh2.writeUInt16LE(8, 8);
+  lfh2.writeUInt32LE(crc32(slideRaw), 14);
+  lfh2.writeUInt32LE(slideDeflated.length, 18);
+  lfh2.writeUInt32LE(slideRaw.length, 22);
+  lfh2.writeUInt16LE(name2.length, 26);
+
+  const offset2 = lfh1.length + name1.length + bigDummyMedia.length;
+  const cd1 = Buffer.alloc(46);
+  cd1.writeUInt32LE(0x02014b50, 0);
+  cd1.writeUInt16LE(20, 4);
+  cd1.writeUInt16LE(20, 6);
+  cd1.writeUInt16LE(0, 10);
+  cd1.writeUInt32LE(crc32(bigDummyMedia), 16);
+  cd1.writeUInt32LE(bigDummyMedia.length, 20);
+  cd1.writeUInt32LE(bigDummyMedia.length, 24);
+  cd1.writeUInt16LE(name1.length, 28);
+  cd1.writeUInt32LE(0, 42);
+
+  const cd2 = Buffer.alloc(46);
+  cd2.writeUInt32LE(0x02014b50, 0);
+  cd2.writeUInt16LE(20, 4);
+  cd2.writeUInt16LE(20, 6);
+  cd2.writeUInt16LE(8, 10);
+  cd2.writeUInt32LE(crc32(slideRaw), 16);
+  cd2.writeUInt32LE(slideDeflated.length, 20);
+  cd2.writeUInt32LE(slideRaw.length, 24);
+  cd2.writeUInt16LE(name2.length, 28);
+  cd2.writeUInt32LE(offset2, 42);
+
+  const cdBuf = Buffer.concat([cd1, name1, cd2, name2]);
+  const cdOffset = offset2 + lfh2.length + name2.length + slideDeflated.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(2, 8);
+  eocd.writeUInt16LE(2, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+
+  const blob = new Blob([lfh1, name1, bigDummyMedia, lfh2, name2, slideDeflated, cdBuf, eocd]);
+  const t0 = Date.now();
+  const res = await extractOfficeTextLocally(blob, 'pptx');
+  const elapsedMs = Date.now() - t0;
+
+  assert.ok(res);
+  assert.equal(res.sectionCount, 1);
+  assert.match(res.text, /AI Unit 1: Fast Local Extraction/);
+  assert.ok(elapsedMs < 250, `Expected <250ms, took ${elapsedMs}ms`);
+});
+
+test('extractOfficeTextLocally returns null cleanly on ZIP64 sentinel headers so server handles it', async () => {
+  const { extractOfficeTextLocally } = await import('../frontend/utils/clientOfficeExtractor.ts');
+  const sig = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0xffff, 10); // ZIP64 entryCount sentinel
+  eocd.writeUInt32LE(0xffffffff, 12);
+  eocd.writeUInt32LE(0xffffffff, 16);
+  const res = await extractOfficeTextLocally(new Blob([sig, eocd]), 'pptx');
+  assert.equal(res, null);
+});
+

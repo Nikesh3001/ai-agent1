@@ -104,6 +104,10 @@ import {
   isUnsupportedBinaryFile,
   normalizeMimeType,
 } from './utils/security';
+import {
+  detectClientOfficeKind,
+  extractOfficeTextLocally,
+} from './utils/clientOfficeExtractor';
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -124,8 +128,45 @@ function mergeCloudWithLocal<T extends { id: string }>(
   return [...localCustom, ...cleanCloud];
 }
 
-const MAX_BINARY_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_BINARY_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB (images, audio)
+const MAX_DOCUMENT_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MB (PDF, DOCX, XLSX, PPTX)
 const MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB
+
+async function readBlobAsBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error || new Error('Failed to read file.'));
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(''));
+}
+
+function revokeConversationBlobUrls(convs: Conversation[]): void {
+  for (const conv of convs) {
+    for (const msg of conv.messages) {
+      if (!msg.attachments) continue;
+      for (const att of msg.attachments) {
+        if (att.previewUrl && att.previewUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(att.previewUrl);
+        }
+      }
+    }
+  }
+}
 
 async function readFileAsAttachment(
   file: File,
@@ -144,39 +185,51 @@ async function readFileAsAttachment(
     );
   }
 
+  // Instant attach for images, PDFs, and audio: zero blocking read/base64 while adding to composer!
+  // Base64 encoding happens lazily only when the user actually sends the message.
   if (isImage || isPdf || isAudio) {
-    if (file.size > MAX_BINARY_ATTACHMENT_BYTES) {
-      throw new Error(`"${file.name}" exceeds the 10 MB limit for images, PDFs, and audio clips.`);
+    const maxBytes = isPdf ? MAX_DOCUMENT_ATTACHMENT_BYTES : MAX_BINARY_ATTACHMENT_BYTES;
+    if (file.size > maxBytes) {
+      throw new Error(
+        isPdf
+          ? `"${file.name}" exceeds the 50 MB limit for PDF documents.`
+          : `"${file.name}" exceeds the 10 MB limit for images and audio clips.`
+      );
     }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
-      reader.readAsDataURL(file);
-    });
-    const base64 = dataUrl.split(',')[1] || '';
-    const safeDataUrl = isImage && base64 ? `data:${normMime};base64,${base64}` : undefined;
     return {
       id,
       name: file.name,
       mimeType: normMime,
       size: file.size,
-      dataBase64: base64,
-      previewUrl: isImage ? safeDataUrl : isAudio ? URL.createObjectURL(file) : undefined,
+      rawFile: file,
+      previewUrl: URL.createObjectURL(file),
     };
   }
 
   if (isOffice) {
-    if (file.size > MAX_BINARY_ATTACHMENT_BYTES) {
-      throw new Error(`"${file.name}" exceeds the 10 MB limit for Office documents.`);
+    if (file.size > MAX_DOCUMENT_ATTACHMENT_BYTES) {
+      throw new Error(`"${file.name}" exceeds the 50 MB limit for Office documents.`);
     }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error(`Failed to read "${file.name}".`));
-      reader.readAsDataURL(file);
-    });
-    const base64 = dataUrl.split(',')[1] || '';
+    const kind = detectClientOfficeKind(normMime, file.name);
+    if (kind) {
+      const localExtracted = await extractOfficeTextLocally(file, kind);
+      if (localExtracted) {
+        if (!localExtracted.text.trim()) {
+          throw new Error(
+            `No readable text was found inside "${file.name}". If it contains scanned images only, export it as a PDF or PNG and upload that instead.`
+          );
+        }
+        return {
+          id,
+          name: file.name,
+          mimeType: 'text/plain',
+          size: file.size,
+          textContent: localExtracted.text,
+        };
+      }
+    }
+    // Fallback to server extraction only if browser lacks DecompressionStream or ZIP variant isn't supported locally
+    const base64 = await readBlobAsBase64(file);
     const authHeaders = getAuthHeaders ? await getAuthHeaders() : {};
     const resp = await fetch('/api/extract-document', {
       method: 'POST',
@@ -393,7 +446,10 @@ export default function App() {
           skipSaveRef.current = true;
           clearFirestoreSyncCaches();
           setActiveStorageScope(null);
-          setConversations([]);
+          setConversations((prev) => {
+            revokeConversationBlobUrls(prev);
+            return [];
+          });
           setProjects([]);
           setLibrary([]);
           setMemories([]);
@@ -642,44 +698,120 @@ export default function App() {
         updateAssistantMsg({ retrievedMemories: retrievedRefs });
       }
 
+      const applyAttachmentRefs = (
+        refs: Array<{ name?: string; fileRef?: string }>
+      ) => {
+        if (!Array.isArray(refs) || refs.length === 0) return;
+        const refByName = new Map<string, string>();
+        for (const r of refs) {
+          if (typeof r?.name === 'string' && typeof r?.fileRef === 'string') {
+            refByName.set(r.name, r.fileRef);
+          }
+        }
+        if (refByName.size === 0) return;
+        // Update in-memory attachment refs immediately (avoids pinning 67 MB base64 strings across turns)
+        for (const m of historyWindow) {
+          if (!m.attachments) continue;
+          for (const a of m.attachments) {
+            const ref = refByName.get(a.name);
+            if (ref && a.mimeType === 'application/pdf') {
+              a.serverFileRef = ref;
+            }
+          }
+        }
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convSnapshot.id
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.attachments?.some((a) => refByName.has(a.name) && a.mimeType === 'application/pdf')
+                      ? {
+                          ...m,
+                          attachments: m.attachments.map((a) => {
+                            const ref = refByName.get(a.name);
+                            return ref && a.mimeType === 'application/pdf'
+                              ? { ...a, serverFileRef: ref }
+                              : a;
+                          }),
+                        }
+                      : m
+                  ),
+                }
+              : c
+          )
+        );
+      };
+
       const historyWindow = historyMessages.slice(-(toolUsed === 'Voice Mode' ? 10 : 22));
       // Keep the most recent prior user turn with attachments intact so follow-up questions
       // ("what's in row 3?", "zoom in on the error") still see the actual image/PDF/file.
       let lastPriorAttachmentIdx = -1;
       for (let i = historyWindow.length - 2; i >= 0; i--) {
         const msg = historyWindow[i];
-        if (msg.role === 'user' && msg.attachments && msg.attachments.some((a) => a.dataBase64 || a.textContent)) {
+        if (
+          msg.role === 'user' &&
+          msg.attachments &&
+          msg.attachments.some((a) => a.serverFileRef || a.dataBase64 || a.rawFile || a.textContent)
+        ) {
           lastPriorAttachmentIdx = i;
           break;
         }
       }
-      const payloadMessages = historyWindow.map((m, idx) => {
-        const keepFullAttachment = idx >= historyWindow.length - 2 || idx === lastPriorAttachmentIdx;
-        return {
-          role: m.role,
-          content: m.content,
-          attachments: m.attachments?.map((a) => ({
-            name: a.name,
-            mimeType: a.mimeType,
-            ...(keepFullAttachment && a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
-            ...(a.textContent
-              ? { textContent: keepFullAttachment ? a.textContent : a.textContent.slice(0, 1200) }
-              : {}),
-          })),
-        };
-      });
 
-      try {
-        const response = await fetch('/api/chat', {
+      const buildPayloadMessages = async (skipFileRefs: Set<string>) =>
+        Promise.all(
+          historyWindow.map(async (m, idx) => {
+            const keepFullAttachment = idx >= historyWindow.length - 2 || idx === lastPriorAttachmentIdx;
+            const serializedAtts = m.attachments
+              ? await Promise.all(
+                  m.attachments.map(async (a) => {
+                    const useFileRef =
+                      keepFullAttachment &&
+                      Boolean(a.serverFileRef) &&
+                      !skipFileRefs.has(a.serverFileRef!) &&
+                      a.mimeType === 'application/pdf';
+                    if (useFileRef) {
+                      return {
+                        name: a.name,
+                        mimeType: a.mimeType,
+                        fileRef: a.serverFileRef,
+                      };
+                    }
+                    let b64 = a.dataBase64;
+                    if (keepFullAttachment && !b64 && a.rawFile) {
+                      b64 = await readBlobAsBase64(a.rawFile);
+                    }
+                    return {
+                      name: a.name,
+                      mimeType: a.mimeType,
+                      ...(keepFullAttachment && b64 ? { dataBase64: b64 } : {}),
+                      ...(a.textContent
+                        ? { textContent: keepFullAttachment ? a.textContent : a.textContent.slice(0, 1200) }
+                        : {}),
+                    };
+                  })
+                )
+              : undefined;
+            return {
+              role: m.role,
+              content: m.content,
+              ...(serializedAtts ? { attachments: serializedAtts } : {}),
+            };
+          })
+        );
+
+      const postChat = async (payloadMessages: unknown, reqId: string) =>
+        fetch('/api/chat', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-request-id': requestId,
+            'x-request-id': reqId,
             ...authHeaders,
           },
           signal: controller.signal,
           body: JSON.stringify({
-            requestId,
+            requestId: reqId,
             conversationId: convSnapshot.id,
             messages: payloadMessages,
             modelMode,
@@ -703,6 +835,37 @@ export default function App() {
           }),
         });
 
+      try {
+        const skippedRefs = new Set<string>();
+        let payloadMessages = await buildPayloadMessages(skippedRefs);
+        let response = await postChat(payloadMessages, requestId);
+
+        // Seamlessly re-upload rawFile once if an actor-scoped server PDF cache handle expired
+        if (response.status === 410) {
+          const errJson = await response.json().catch(() => ({}));
+          if (errJson?.code === 'FILE_REF_EXPIRED' && Array.isArray(errJson.expiredFileRefs)) {
+            for (const ref of errJson.expiredFileRefs) {
+              if (typeof ref === 'string') skippedRefs.add(ref);
+            }
+            for (const m of historyWindow) {
+              if (!m.attachments) continue;
+              for (const a of m.attachments) {
+                if (a.serverFileRef && skippedRefs.has(a.serverFileRef)) {
+                  a.serverFileRef = undefined;
+                }
+              }
+            }
+            const retryReqId =
+              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            payloadMessages = await buildPayloadMessages(skippedRefs);
+            response = await postChat(payloadMessages, retryReqId);
+          } else {
+            throw new Error(errJson?.error || `Request failed with status ${response.status}`);
+          }
+        }
+
         if (!response.ok) {
           const errJson = await response.json().catch(() => ({}));
           if (errJson.usage) {
@@ -717,6 +880,9 @@ export default function App() {
 
         if (toolUsed !== 'Voice Mode' && !settings.streamResponses) {
           const data = await response.json();
+          if (Array.isArray(data.attachmentRefs)) {
+            applyAttachmentRefs(data.attachmentRefs);
+          }
           accumulatedText = data.text || '';
           accumulatedThoughts = data.thoughts || '';
           collectedCitations = data.citations || [];
@@ -836,6 +1002,8 @@ export default function App() {
           } else if (eventName === 'security' && parsed.report) {
             collectedSecurityReport = parsed.report as SecurityPipelineReport;
             updateAssistantMsg({ securityReport: collectedSecurityReport });
+          } else if (eventName === 'attachment_refs' && Array.isArray(parsed.refs)) {
+            applyAttachmentRefs(parsed.refs);
           } else if (eventName === 'thought' && parsed.text) {
             accumulatedThoughts += parsed.text;
             scheduleStreamUi('thought');
@@ -1639,6 +1807,8 @@ export default function App() {
         }
         onDeleteConversation={(id) => {
           setConversations((prev) => {
+            const removed = prev.find((c) => c.id === id);
+            if (removed) revokeConversationBlobUrls([removed]);
             const next = prev.filter((c) => c.id !== id);
             if (activeConversationId === id) {
               setActiveConversationId(next[0]?.id ?? null);
@@ -2252,6 +2422,7 @@ export default function App() {
               onExportWorkspace={handleExportWorkspace}
               onClearChats={() => {
                 const toDelete = [...conversations];
+                revokeConversationBlobUrls(toDelete);
                 setConversations([]);
                 setActiveConversationId(null);
                 setIsShowingWelcome(true);
@@ -2289,7 +2460,10 @@ export default function App() {
         onAskAboutAttachment={(prompt, tool) => {
           const targetAttachment = previewAttachment;
           setActiveView('chat');
-          if (targetAttachment && (targetAttachment.dataBase64 || targetAttachment.textContent)) {
+          if (
+            targetAttachment &&
+            (targetAttachment.dataBase64 || targetAttachment.rawFile || targetAttachment.textContent)
+          ) {
             setAttachments((prev) => prev.filter((a) => a.id !== targetAttachment.id));
             handleSendMessage(prompt, tool, [targetAttachment]);
           } else {

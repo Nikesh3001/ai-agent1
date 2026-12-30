@@ -927,7 +927,9 @@ export const Composer: React.FC<ComposerProps> = ({
                     )}
                     <span className="truncate max-w-[130px]">{att.name}</span>
                     <span className="font-mono text-[11px] text-on-surface-variant tabular-nums shrink-0">
-                      {att.size >= 1024 * 1024
+                      {att.isProcessing
+                        ? 'Reading…'
+                        : att.size >= 1024 * 1024
                         ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
                         : `${Math.max(1, Math.round(att.size / 1024))} KB`}
                     </span>

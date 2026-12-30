@@ -1,6 +1,6 @@
 import zlib from 'node:zlib';
 
-const MAX_ZIP_ENTRIES = 160;
+const MAX_ZIP_ENTRIES = 1500;
 const MAX_SINGLE_ENTRY_BYTES = 2_000_000;
 const MAX_TOTAL_DECOMPRESSED_BYTES = 6_000_000;
 const MAX_EXTRACTED_CHARS = 80_000;
@@ -331,7 +331,7 @@ export function extractTextFromOfficeBuffer(
     if (slideEntries.length === 0) {
       throw new Error('Could not find slide content inside the .pptx file.');
     }
-    for (const slide of slideEntries.slice(0, 60)) {
+    for (const slide of slideEntries.slice(0, 150)) {
       const xml = readZipEntryBuffer(buf, slide, budget)?.toString('utf8') || '';
       const slideText = parsePptxSlideXmlToText(xml);
       if (slideText) {
