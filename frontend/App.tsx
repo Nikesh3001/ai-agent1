@@ -2112,11 +2112,9 @@ export default function App() {
                   compactMode={settings.compactMode}
                   fontSize={settings.fontSize}
                   autoSaveFacts={settings.autoSaveFacts}
-                  verifyingMessageId={verifyingMessageId}
                   onCopyMessage={(content) => navigator.clipboard?.writeText(content)}
                   onEditUserMessage={handleEditUserMessage}
                   onRegenerateResponse={handleRegenerateResponse}
-                  onVerifyMessage={handleVerifyMessage}
                   onSaveToMemory={handleSaveChatInsightToMemory}
                   onPreviewAttachment={(att) => setPreviewAttachment(att)}
                   onFeedback={handleFeedback}

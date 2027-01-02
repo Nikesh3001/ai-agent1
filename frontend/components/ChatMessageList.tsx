@@ -9,11 +9,9 @@ interface ChatMessageListProps {
   compactMode?: boolean;
   fontSize?: 'default' | 'comfortable';
   autoSaveFacts?: boolean;
-  verifyingMessageId?: string | null;
   onCopyMessage: (content: string) => void;
   onEditUserMessage: (messageId: string, newContent: string) => void;
   onRegenerateResponse: (assistantMessageId: string) => void;
-  onVerifyMessage: (assistantMessageId: string) => void;
   onSaveToMemory?: (title: string, content: string) => Promise<void> | void;
   onFeedback: (messageId: string, value: 'up' | 'down', note?: string) => void;
   onPreviewAttachment: (att: AttachmentItem) => void;
@@ -32,11 +30,9 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
   compactMode = false,
   fontSize = 'default',
   autoSaveFacts = false,
-  verifyingMessageId = null,
   onCopyMessage,
   onEditUserMessage,
   onRegenerateResponse,
-  onVerifyMessage,
   onSaveToMemory,
   onFeedback,
   onPreviewAttachment,
@@ -213,7 +209,6 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
         }
 
         const thoughtsVisible = !!expandedThoughts[msg.id];
-        const isVerifying = verifyingMessageId === msg.id;
 
         return (
           <article key={msg.id} className="flex items-start gap-4">
@@ -598,28 +593,6 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = React.memo(({
                         Regenerate
                       </span>
                     </button>
-
-                    {msg.content.trim().length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => onVerifyMessage(msg.id)}
-                        disabled={isVerifying}
-                        aria-label="Verify claims and assumptions"
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-secondary hover:bg-surface-container-high hover:text-on-surface transition-colors duration-100 whitespace-nowrap disabled:opacity-50"
-                      >
-                        <span
-                          className={`material-symbols-outlined text-[16px] ${
-                            isVerifying ? 'animate-spin' : ''
-                          }`}
-                          aria-hidden="true"
-                        >
-                          {isVerifying ? 'progress_activity' : 'fact_check'}
-                        </span>
-                        <span className="font-label text-[12px] leading-[14px] font-medium">
-                          {isVerifying ? 'Verifying…' : msg.verification ? 'Re-verify' : 'Verify'}
-                        </span>
-                      </button>
-                    )}
 
                     <button
                       type="button"

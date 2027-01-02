@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AI_TOOLS, MODEL_MODES, TEACHER_QUICK_ACTIONS, TEACHING_MODES } from '../data/seedData';
 import { AttachmentItem, ModelMode, TeachingMode, ToolId } from '../types';
 import { mergeTranscriptSegments } from '../utils/voicePipeline';
@@ -204,11 +204,24 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, [cleanupRecognition, stopMediaTracks, stopRecordingTimer]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
+    if (!value) {
+      el.style.height = '';
+      el.style.overflowY = 'hidden';
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    const measured = el.scrollHeight;
+    if (measured <= 0) {
+      el.style.height = '';
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    const nextHeight = Math.min(Math.max(measured, 52), 180);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = measured > 180 ? 'auto' : 'hidden';
   }, [value, inputRef]);
 
   // --- Voice Typing (Web Speech API) ---
@@ -732,7 +745,13 @@ export const Composer: React.FC<ComposerProps> = ({
               onAddAttachments(e.dataTransfer.files);
             }
           }}
-          className={`p-3.5 sm:p-4 rounded-xl bg-surface-container border transition-colors duration-100 flex flex-col gap-2 ${
+          onClick={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            if (target.closest('button, input, textarea, select, audio, a, [role="menu"]')) return;
+            inputRef.current?.focus();
+          }}
+          className={`p-3.5 sm:p-4 rounded-xl bg-surface-container border transition-colors duration-100 flex flex-col gap-2 cursor-text ${
             isDragging
               ? 'border-primary bg-surface-container-high'
               : 'border-outline-variant focus-within:border-primary'
@@ -1107,7 +1126,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   : 'What would you like to learn? (e.g., Teach me recursion from scratch)'
                 : 'Ask anything, explore ideas, or paste/drop a file or screenshot...'
             }
-            className="w-full resize-none bg-transparent border-0 p-0 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-0 font-body text-[16px] leading-[26px]"
+            className="block shrink-0 w-full min-h-[52px] max-h-[180px] overflow-y-auto resize-none bg-transparent border-0 p-0 text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:ring-0 font-body text-[16px] leading-[26px]"
           />
 
           <input
